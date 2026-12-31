@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Runs cargo inside a Rust container, for machines without a Rust toolchain.
+# Usage: scripts/cargo build --release
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+mkdir -p "$root/.cache/cargo-home"
+exec docker run --rm -i \
+  --user "$(id -u):$(id -g)" \
+  -v "$root":/work -w /work \
+  -e CARGO_HOME=/work/.cache/cargo-home \
+  -e HOME=/work/.cache \
+  ${ANTHROPIC_API_KEY:+-e ANTHROPIC_API_KEY} \
+  rust:slim-bookworm cargo "$@"

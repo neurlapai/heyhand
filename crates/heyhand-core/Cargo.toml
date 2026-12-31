@@ -1,0 +1,16 @@
+[package]
+name = "heyhand-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Wire protocol, framing and pinned-TLS client shared by heyhand-cli and heyhand-host"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rustls.workspace = true
+sha2.workspace = true
+hex.workspace = true
+spake2 = "0.4"
+getrandom = "0.2"

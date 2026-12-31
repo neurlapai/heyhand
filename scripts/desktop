@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# A throwaway test desktop in Docker, running heyhand-host from this build.
+#   scripts/desktop up [debug|release]   start it and print its pairing URL
+#   scripts/desktop url                  print the pairing URL again
+#   scripts/desktop down                 remove it
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+name=heyhand-desktop
+case "${1:-}" in
+  up)
+    profile="${2:-release}"
+    [ -x "$root/target/$profile/heyhand-host" ] || { echo "build first: scripts/cargo build$([ "$profile" = release ] && echo " --release")" >&2; exit 1; }
+    docker build -q -f "$root/docker/Dockerfile.desktop" -t "$name" "$root" >/dev/null
+    docker rm -f "$name" >/dev/null 2>&1 || true
+    # Published on this machine only.
+    docker run -d --name "$name" -p 127.0.0.1:7890:7890 \
+      -e SCREEN="${SCREEN:-1920x1080x24}" -e ADVERTISE=127.0.0.1 \
+      -v "$root/target/$profile":/opt/heyhand:ro "$name" >/dev/null
+    for _ in $(seq 50); do
+      docker logs "$name" 2>/dev/null | grep -q '^heyhand://' && break
+      sleep 0.2
+    done
+    docker logs "$name" 2>/dev/null | grep '^heyhand://' || { docker logs "$name" >&2; exit 1; }
+    ;;
+  url) docker logs "$name" 2>/dev/null | grep '^heyhand://' | tail -1 ;;
+  down) docker rm -f "$name" >/dev/null ;;
+  *) sed -n '2,5p' "$0" | cut -c3-; exit 2 ;;
+esac

@@ -1,0 +1,20 @@
+[package]
+name = "heyhand-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The agent as a desktop app, for the remote computer: shows its pairing link, who controls it and what they do"
+
+[dependencies]
+heyhand-host = { path = "../heyhand-host" }
+heyhand-core = { path = "../heyhand-core" }
+heyhand-ui = { path = "../heyhand-ui" }
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "clipboard", "accesskit"] }
+# Not used directly: turns on the title bar and borders eframe leaves off on Wayland.
+winit = { version = "0.30", default-features = false, features = ["wayland-dlopen", "wayland-csd-adwaita"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+embed-resource = "3"

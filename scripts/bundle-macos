@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# On a Mac: builds the two apps into target/macos/:
+#   Heyhand.app        the app for the computer that has the AI
+#   Heyhand Agent.app  the agent, for the Mac to be controlled
+# macOS ties the permissions it grants to an app's signature. By default the
+# apps are signed for this Mac only (ad hoc), and after every rebuild macOS asks
+# for the permissions again. To keep them, sign with a certificate of yours:
+#   HEYHAND_SIGN_IDENTITY='Apple Development: ...' scripts/bundle-macos
+# (`security find-identity -v -p codesigning` lists them.)
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+cargo build --release -p heyhand-app -p heyhand-agent
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+bundle() { # NAME EXECUTABLE IDENTIFIER ICON
+  local app="target/macos/$1.app"
+  rm -rf "$app"
+  mkdir -p "$app/Contents/MacOS"
+  cp "target/release/$2" "$app/Contents/MacOS/$2"
+  # The icon, in the sizes the Dock and Finder ask for.
+  local set="target/macos/$4.iconset"
+  rm -rf "$set"
+  mkdir -p "$set" "$app/Contents/Resources"
+  for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "assets/brand/$4-icon-mac.png" --out "$set/icon_${size}x${size}.png" >/dev/null
+    sips -z "$((size * 2))" "$((size * 2))" "assets/brand/$4-icon-mac.png" --out "$set/icon_${size}x${size}@2x.png" >/dev/null
+  done
+  iconutil -c icns "$set" -o "$app/Contents/Resources/icon.icns"
+  rm -rf "$set"
+  cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>$1</string>
+  <key>CFBundleDisplayName</key><string>$1</string>
+  <key>CFBundleIdentifier</key><string>$3</string>
+  <key>CFBundleExecutable</key><string>$2</string>
+  <key>CFBundleIconFile</key><string>icon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+PLIST
+  codesign --force --sign "${HEYHAND_SIGN_IDENTITY:--}" "$app"
+  echo "$app"
+}
+bundle "Heyhand" heyhand ai.neurlap.heyhand app
+bundle "Heyhand Agent" heyhand-agent ai.neurlap.heyhand.agent agent

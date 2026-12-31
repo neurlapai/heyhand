@@ -1,0 +1,10 @@
+[package]
+name = "heyhand-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The look the two Heyhand apps share: colours, type, logo and a few widgets"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }

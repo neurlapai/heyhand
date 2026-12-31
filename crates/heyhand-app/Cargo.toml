@@ -1,0 +1,31 @@
+[package]
+name = "heyhand-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Desktop app: connects to a remote heyhand-host, offers it to an AI over MCP and mirrors what the AI does"
+
+[[bin]]
+name = "heyhand"
+path = "src/main.rs"
+
+[dependencies]
+heyhand-cli = { path = "../heyhand-cli" }
+heyhand-core = { path = "../heyhand-core" }
+heyhand-ui = { path = "../heyhand-ui" }
+anyhow.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+hex.workspace = true
+getrandom = "0.2"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "clipboard", "accesskit"] }
+tiny_http = "0.12.2"
+# Not used directly: turns on the title bar and borders eframe leaves off on Wayland.
+winit = { version = "0.30", default-features = false, features = ["wayland-dlopen", "wayland-csd-adwaita"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+embed-resource = "3"

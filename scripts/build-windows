@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Builds the Windows programs into target/x86_64-pc-windows-gnu/release/:
+#   heyhand-agent.exe  the agent with a window
+#   heyhand-host.exe   the same agent as a console program
+#   heyhand.exe    the app for the computer that has the AI
+#   heyhand-cli.exe        the command-line tools, with the MCP server over stdio
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+docker build -q -f "$root/docker/Dockerfile.windows-build" -t heyhand-windows-build "$root" >/dev/null
+mkdir -p "$root/.cache/cargo-home"
+exec docker run --rm -i \
+  --user "$(id -u):$(id -g)" \
+  -v "$root":/work -w /work \
+  -e CARGO_HOME=/work/.cache/cargo-home -e HOME=/work/.cache \
+  heyhand-windows-build cargo build --release --target x86_64-pc-windows-gnu -p heyhand-host -p heyhand-agent -p heyhand-app -p heyhand-cli "$@"

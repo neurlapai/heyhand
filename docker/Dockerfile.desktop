@@ -1,0 +1,14 @@
+# A throwaway X11 desktop for trying heyhand-host: Xvfb, a window manager and a few apps.
+# It also has the libraries heyhand needs, so a second container can play the AI's computer.
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      xvfb openbox xterm x11-apps x11-utils x11-xserver-utils xdotool \
+      fonts-dejavu-core mousepad dbus-x11 curl \
+      libgl1 libegl1 libgl1-mesa-dri libxkbcommon0 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 libx11-xcb1 \
+    && rm -rf /var/lib/apt/lists/*
+RUN useradd -m desk
+USER desk
+WORKDIR /home/desk
+ENV DISPLAY=:1 HEYHAND_HOST_STATE=/home/desk/.config/heyhand-host
+COPY --chown=desk docker/desktop-entrypoint.sh /usr/local/bin/desktop-entrypoint
+ENTRYPOINT ["/usr/local/bin/desktop-entrypoint"]

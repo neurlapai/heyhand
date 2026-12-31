@@ -1,0 +1,286 @@
+# Heyhand
+
+Give an AI agent the screen, mouse and keyboard of a remote computer.
+
+Two apps, written in Rust:
+
+- **The agent, `heyhand-agent`**, runs on the remote computer. Its window shows
+  the computer's address and a short code to connect with, who is controlling
+  the computer and what they do, and a button that pauses control.
+- **The app, `heyhand`**, runs on the computer that has the AI. It connects to
+  the agent by that address and code, gives you an MCP URL to hand to the AI, and mirrors the remote
+  screen live so you can watch what the AI does: the pointer is ringed, each
+  click ripples, and every action is listed.
+
+```
+ your AI ──MCP──► heyhand (window: live mirror, pointer, activity)
+                     │  TLS, pinned certificate, token
+                     ▼
+                  heyhand-agent on the remote computer (screen capture, mouse, keyboard)
+```
+
+For scripts and machines without a person, the same agent comes as a console
+program, `heyhand-host`, and there is a command-line controller, `heyhand-cli`.
+
+## Status
+
+| | Windows (10 or later, 64-bit) | Linux | macOS |
+| --- | --- | --- | --- |
+| Agent (the controlled computer) | yes | X11 sessions only, not Wayland | yes (Apple silicon) |
+| App and `heyhand-cli` (the computer with the AI) | yes | yes, X11 and Wayland | yes (Apple silicon) |
+
+The two sides need not match: the Windows app has controlled a Linux agent,
+and the Linux app a Windows agent.
+
+- Windows: it controls the primary monitor of the session it is started in.
+  Windows keeps injected input away from the windows of programs run as
+  administrator (unless the agent is too), and does not say so: the action
+  reports success and nothing happens. The lock screen and the UAC prompt are
+  out of reach too; the agent is meant to refuse actions with a message while
+  one is showing, which has not been tested.
+  Tested on Windows 11 at 100% display scaling with one monitor. Untested:
+  display scaling above 100%, several monitors, and video or protected content.
+  Text is typed at about 30 characters a second, because faster typing loses
+  characters in some applications.
+- Linux: in a Wayland session the agent refuses to start unless given
+  `--allow-wayland`, which reaches XWayland applications only.
+
+- macOS: the agent controls the main display. macOS lets it do nothing until
+  the person at the Mac allows it in System Settings, Privacy & Security:
+  **Screen & System Audio Recording** to see the screen, and to use the mouse
+  and keyboard **System & App Protection Override** (macOS 27.3 and later) or
+  **Accessibility** (earlier versions). The agent asks macOS for both when it
+  starts, and its window says which is missing, with a button that opens the
+  right list. Tested on macOS 27.3, Apple silicon, on a display at 1x scaling.
+  Untested: Retina scaling, the lock screen, older macOS versions. Shortcuts
+  are pressed by key position on a US keyboard, and typed text is sent as
+  characters, so an application's own autocorrection still applies to it.
+
+Not built yet: a native Wayland agent. Each agent backend is one file in
+`crates/heyhand-host/src/` behind the wire protocol, so each is an addition,
+not a rewrite. The app is built with egui and needs OpenGL.
+
+On Windows the app keeps its MCP secret and the saved pairing in
+`%APPDATA%\heyhand`, protected by that folder's per-user permissions.
+
+## Build
+
+```sh
+cargo build --release          # needs Rust 1.94.1 or later and a C compiler
+# no Rust installed? build in a container instead:
+scripts/cargo build --release
+```
+
+The programs are `heyhand-agent`, `heyhand`, `heyhand-host` and `heyhand-cli`, in
+`target/release/`.
+
+The Windows programs are built from Linux in a container (building them on
+Windows itself has not been tried):
+
+On a Mac, `scripts/bundle-macos` builds `Heyhand.app` and `Heyhand Agent.app`
+into `target/macos/`. macOS ties the permissions it grants to an app's
+signature: signed for that Mac only, the default, it asks for them again after
+every rebuild, and signed with a certificate of yours
+(`HEYHAND_SIGN_IDENTITY='Apple Development: ...' scripts/bundle-macos`) it
+keeps them.
+
+```sh
+scripts/build-windows          # heyhand-agent.exe, heyhand.exe, heyhand-host.exe and heyhand-cli.exe
+                               # in target/x86_64-pc-windows-gnu/release/
+```
+
+### Look
+
+Both windows share one look, in `crates/heyhand-ui`: the colours, the symbol
+and the typeface (Plus Jakarta Sans, in `assets/fonts/` with its licence) of
+the brand kit in `assets/brand/kit/`. The icons in `assets/brand/` are made
+from the kit by `scripts/cargo run -p brand-assets`; run it again when the kit
+changes. The kit has one app icon, the symbol on a dark tile, which the app
+uses; the agent uses the symbol on the kit's pale tile, so the two can be told
+apart in a taskbar or Dock.
+
+## Try it on a throwaway desktop
+
+`scripts/desktop` starts a virtual X11 desktop in Docker with the agent
+running in it, published on this machine only. Open the app on it:
+
+```sh
+target/release/heyhand --connect "$(scripts/desktop up)"
+```
+
+The window shows the virtual desktop. Give the MCP URL in the window to your
+AI, or drive it by hand from another terminal:
+
+```sh
+export HEYHAND_REMOTE="$(scripts/desktop url)"
+target/release/heyhand-cli click 400 250
+target/release/heyhand-cli type 'hello from far away'
+scripts/desktop down
+```
+
+## Set up a real remote computer
+
+Copy `heyhand-agent` (`heyhand-agent.exe` on Windows) to the remote computer and open
+it in the desktop session you want controlled. Its window shows two things to
+enter in the app on the other computer: the computer's **address** and an
+8-digit **code**.
+
+The code works once and then changes. After five wrong codes it changes too,
+and the agent accepts no code for a minute, then two, doubling up to an hour.
+A computer that has connected needs no code again: the app keeps
+what it got from the agent, which is the fingerprint of the agent's
+certificate and a secret token. The connection is TLS: the app accepts only
+the certificate with that fingerprint, and the agent accepts only a controller
+that sends the token. While someone is connected the window covers the code,
+since they can see the window too.
+
+A short code is enough because of how it is used: the two sides run a key
+exchange (SPAKE2) that gives them the same key only if they used the same
+code, and each proves it has the key over the certificate the connection
+used. Someone in between, or someone guessing, gets one try per attempt and
+learns nothing about the code from a wrong one, and the lockout keeps the
+tries few. It is still eight digits: on a network you do not trust, keep the
+agent closed when you are not using it.
+
+**Copy pairing link** gives the same fingerprint and token as one link,
+`heyhand://192.168.1.20:7890?fp=...&token=...`, for connecting without a code
+(scripts, or pasting into the app's address field). It does not change and
+anyone who has it can control that desktop, so treat it like a password; the
+window never displays it.
+
+The window lists who is connected and what they do. **Pause control** refuses
+every action, and pairing, until someone at the computer resumes it. **Forget
+all computers** ends every computer's access: connections close, the pairing
+link changes, and each computer needs the code again. The close button only
+minimizes the window, since whoever controls the computer can reach it too;
+**Quit agent** stops the agent.
+
+While the computer is controlled, the Windows agent marks its screen for
+whoever sits at it: a glow moves around the edges of the screen, and a coloured
+pointer follows the controller's pointer and ripples when it presses a button.
+Both go when the controller disconnects or control is paused. Clicks pass
+through them, and they are left out of screen captures, so the AI and the
+app's mirror see the screen without them. This needs Windows 10 version 2004
+or later; on older versions the agent window says that it cannot show them.
+They cover the primary monitor, and cannot appear over the lock screen, the
+UAC prompt or a full-screen game. The console agent and the Linux agent do not
+have them.
+
+On Windows it is a single file with nothing to install. The file is not
+signed, so SmartScreen may warn on first run (**More info**, **Run anyway**),
+and the firewall asks whether to let it accept connections: allow it for the
+kind of network the computer is on. It must run in the signed-in session, not
+as a service.
+
+`heyhand-host` is the same agent without a window. It prints the pairing link and
+the code, and takes options:
+
+- `--advertise NAME` puts another address in the URL, such as a public name.
+- `--listen 127.0.0.1:7890` accepts this machine only, for use behind an SSH
+  tunnel (`ssh -N -L 7890:127.0.0.1:7890 user@remote`).
+- `--reset` replaces the certificate and token.
+
+There is no installer or service yet: the agent runs while its window is
+open. Across the internet the remote computer's port must be
+reachable (port forwarding, a VPN or the SSH tunnel); there is no relay.
+
+## Use it with an AI
+
+1. On the remote computer, open `heyhand-agent`. It shows an address and a code.
+2. On your computer, open `heyhand`, enter the address and the code and press
+   **Connect**. The remote screen appears in the window. Next time the
+   address is filled in and no code is needed.
+3. Give the AI the MCP URL shown in the app (**Copy URL**). For Claude Code,
+   **Copy Claude Code command** gives the whole line:
+
+   ```sh
+   claude mcp add --transport http heyhand http://127.0.0.1:7891/mcp/<secret>
+   ```
+
+4. Ask the AI to do something on the remote computer, and watch it in the app.
+
+The MCP URL works only from your own computer, stays the same between runs,
+and its last part is a secret: anything that has it can control the remote
+computer while the app is connected. `heyhand --connect 'heyhand://...'` connects
+at startup, and `--mcp-port` changes the port.
+
+### Without the window
+
+`heyhand-cli pair ADDRESS CODE` pairs from the command line and prints the pairing
+link, which the other `heyhand-cli` commands take in `--remote` or `HEYHAND_REMOTE`.
+
+`heyhand-cli mcp` is the same MCP server over stdio, with no mirror:
+
+```sh
+claude mcp add heyhand -e HEYHAND_REMOTE='heyhand://...' -- /path/to/heyhand-cli mcp
+```
+
+`heyhand-cli run` is a built-in Claude agent that carries out one task by itself:
+
+```sh
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+heyhand-cli run 'Open the text editor and write a haiku about the sea'
+```
+
+`--confirm` asks before each mouse or keyboard action, `--max-steps` bounds
+the run (default 60), `--model` and `--effort` choose the model (default
+`claude-opus-5-6`) and how hard it thinks. Ctrl-C stops it; the agent on the
+remote computer releases any key or button still held when a controller
+disconnects.
+
+## Tools
+
+Coordinates are pixels of the latest full screenshot. Screenshots are scaled
+to at most `--max-edge` pixels on the long side (default 1366), and `heyhand-cli`
+converts every point to the remote display.
+
+| Tool | Input |
+| --- | --- |
+| `screenshot` | none |
+| `zoom` | `region`: `[x0, y0, x1, y1]` |
+| `left_click`, `right_click`, `middle_click`, `double_click`, `triple_click` | `coordinate` (optional), `text`: modifiers to hold (optional) |
+| `left_click_drag` | `start_coordinate`, `coordinate` |
+| `mouse_move` | `coordinate` |
+| `left_mouse_down`, `left_mouse_up` | none |
+| `cursor_position` | none |
+| `scroll` | `scroll_direction`, `scroll_amount`, `coordinate` (optional) |
+| `type` | `text` (any Unicode) |
+| `key` | `text`: a key or combination such as `Return` or `ctrl+shift+t`; `repeat` |
+| `hold_key` | `text`, `duration` in seconds |
+| `wait` | `duration` in seconds |
+
+`heyhand-cli do <tool> '<json input>'` runs any of them by hand.
+
+## Safety
+
+An agent with a mouse and keyboard can do whatever the remote user can. What
+is on the screen steers the model, and a web page or a notification can try to
+misdirect it.
+
+- Prefer a dedicated machine, VM or container for the host, logged in to
+  nothing the task does not need.
+- Use `heyhand-cli run --confirm` when actions have real effects.
+- The host logs every action it performs, except typed text, which may be a
+  password. It refuses points outside the display, long holds and very large
+  repeat or scroll counts instead of moving them into range.
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `crates/heyhand-core` | wire protocol, framing, pinned TLS, blocking client |
+| `crates/heyhand-host` | the agent's server with its Windows and X11 backends, and the console agent |
+| `crates/heyhand-agent` | the agent as a desktop app |
+| `crates/heyhand-cli` | the tool layer, the MCP server, the Claude agent and the CLI |
+| `crates/heyhand-app` | the desktop app: connection, MCP over HTTP, live mirror |
+| `crates/heyhand-ui` | the look the two apps share |
+| `assets/`, `tools/brand-assets` | the brand kit, the font, and the tool that makes the icons |
+| `docker/`, `scripts/desktop` | the throwaway test desktop |
+| `scripts/build-windows` | builds the Windows agent from Linux |
+
+The wire protocol is in `crates/heyhand-core/src/lib.rs`: length-prefixed JSON
+frames over TLS, with coordinates in remote display pixels.
+
+```sh
+scripts/cargo test             # unit tests, including the agent loop against a mock API
+```

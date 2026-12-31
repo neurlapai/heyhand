@@ -1,0 +1,11 @@
+[package]
+name = "brand-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Makes the icons in assets/brand/ from the brand kit in assets/brand/kit/"
+
+[dependencies]
+anyhow.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }

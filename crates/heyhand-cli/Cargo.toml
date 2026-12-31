@@ -1,0 +1,19 @@
+[package]
+name = "heyhand-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Controller: gives a person, an MCP client or a Claude agent the mouse, keyboard and screen of a remote heyhand-host"
+
+[dependencies]
+heyhand-core = { path = "../heyhand-core" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+base64 = "0.22"
+anthropic = "0.5.0"
+tokio = { version = "1.55.1", features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+anthropic = { version = "0.5.0", features = ["test-util"] }

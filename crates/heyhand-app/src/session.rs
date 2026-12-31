@@ -1,0 +1,262 @@
+//! The link to the remote computer: one connection that carries the AI's
+//! actions and one that streams the mirror, plus the state the window shows.
+
+use anyhow::{anyhow, Result};
+use heyhand_cli::computer::{Computer, Output};
+use heyhand_core::client::Connection;
+use heyhand_core::pairing::Pairing;
+use heyhand_core::ImageFormat;
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// Longest side of a screenshot the AI receives.
+const AI_EDGE: u32 = 1366;
+/// Longest side of a mirror frame.
+const MIRROR_EDGE: u32 = 1600;
+const MIRROR_INTERVAL: Duration = Duration::from_millis(100);
+const RETRY_INTERVAL: Duration = Duration::from_secs(2);
+const LOG_LINES: usize = 500;
+
+#[derive(Clone, PartialEq)]
+pub enum Status {
+    Disconnected,
+    Connecting,
+    Connected {
+        host: String,
+        width: u32,
+        height: u32,
+    },
+    /// The connection failed or dropped; the session keeps trying.
+    Retrying(String),
+}
+
+pub struct Frame {
+    pub width: usize,
+    pub height: usize,
+    pub rgb: Vec<u8>,
+    /// Where the remote pointer is, as a fraction of the display.
+    pub pointer: Option<(f32, f32)>,
+    /// Goes up with every frame, so the window knows when to redraw.
+    pub seq: u64,
+}
+
+pub struct LogLine {
+    pub at: Instant,
+    pub text: String,
+    pub failed: bool,
+}
+
+/// What the window reads. Written by the session's threads.
+pub struct View {
+    pub status: Status,
+    pub frame: Option<Frame>,
+    pub log: VecDeque<LogLine>,
+    /// The AI's latest click: where, as a fraction of the display, and when.
+    pub click: Option<((f32, f32), Instant)>,
+    pub started: Instant,
+}
+
+impl View {
+    pub fn new() -> Self {
+        Self { status: Status::Disconnected, frame: None, log: VecDeque::new(), click: None, started: Instant::now() }
+    }
+
+    fn log(&mut self, text: String, failed: bool) {
+        if self.log.len() == LOG_LINES {
+            self.log.pop_front();
+        }
+        self.log.push_back(LogLine { at: Instant::now(), text, failed });
+    }
+}
+
+pub type SharedView = Arc<Mutex<View>>;
+
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A live link to one remote computer. Dropping it disconnects.
+pub struct Session {
+    pairing: Pairing,
+    view: SharedView,
+    /// The connection the AI's actions use. Made on first use and after a loss.
+    computer: Mutex<Option<Computer>>,
+    stop: Arc<AtomicBool>,
+    repaint: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Session {
+    /// Starts mirroring. `repaint` is called whenever the view changes.
+    pub fn start(pairing: Pairing, view: SharedView, repaint: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        lock(&view).status = Status::Connecting;
+        let session = Arc::new(Self {
+            pairing,
+            view,
+            computer: Mutex::new(None),
+            stop: Arc::new(AtomicBool::new(false)),
+            repaint: Box::new(repaint),
+        });
+        let mirror = session.clone();
+        std::thread::spawn(move || mirror.mirror());
+        session
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        *lock(&self.computer) = None;
+        let mut view = lock(&self.view);
+        view.status = Status::Disconnected;
+        view.frame = None;
+        drop(view);
+        (self.repaint)();
+    }
+
+    /// Runs one of the AI's tool calls and records it for the window.
+    pub fn run_tool(&self, name: &str, input: &Value) -> Result<Output> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(anyhow!("the app is not connected to a remote computer"));
+        }
+        let mut slot = lock(&self.computer);
+        let result = (|| {
+            let computer = match &mut *slot {
+                Some(computer) => computer,
+                None => slot.insert(Computer::connect(&self.pairing, AI_EDGE)?),
+            };
+            let size = computer.screenshot_size();
+            let output = computer.execute(name, input)?;
+            Ok((output, size))
+        })();
+        // A dead connection would fail every later call too; connect again next time.
+        if result.as_ref().is_err_and(|e: &anyhow::Error| e.to_string().contains("lost the connection")) {
+            *slot = None;
+        }
+        drop(slot);
+
+        let mut view = lock(&self.view);
+        match &result {
+            Ok((_, size)) => {
+                if name.contains("click") {
+                    if let Some(at) = point(input, "coordinate", *size) {
+                        view.click = Some((at, Instant::now()));
+                    }
+                }
+                view.log(describe(name, input), false);
+            }
+            Err(error) => view.log(format!("{} failed: {error:#}", describe(name, input)), true),
+        }
+        drop(view);
+        (self.repaint)();
+        result.map(|(output, _)| output)
+    }
+
+    /// Streams the remote screen into the view until stopped, reconnecting as needed.
+    fn mirror(&self) {
+        while !self.stop.load(Ordering::Relaxed) {
+            let error = match self.mirror_once() {
+                Ok(()) => return,
+                // The outermost message says what went wrong; the rest is TLS detail.
+                Err(error) => error.to_string(),
+            };
+            if self.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            lock(&self.view).status = Status::Retrying(error);
+            (self.repaint)();
+            std::thread::sleep(RETRY_INTERVAL);
+        }
+    }
+
+    fn mirror_once(&self) -> Result<()> {
+        let mut conn = Connection::connect(&self.pairing)?;
+        let (width, height) = (conn.info().width, conn.info().height);
+        lock(&self.view).status = Status::Connected { host: self.pairing.host.clone(), width, height };
+        let mut seq = lock(&self.view).frame.as_ref().map_or(0, |f| f.seq);
+        while !self.stop.load(Ordering::Relaxed) {
+            let began = Instant::now();
+            let shot = conn.screenshot(None, Some((MIRROR_EDGE, MIRROR_EDGE)), true, ImageFormat::Jpeg)?;
+            let format = match shot.format {
+                ImageFormat::Jpeg => image::ImageFormat::Jpeg,
+                ImageFormat::Png => image::ImageFormat::Png,
+            };
+            let rgb = image::load_from_memory_with_format(&shot.data, format)?.into_rgb8();
+            seq += 1;
+            let frame = Frame {
+                width: rgb.width() as usize,
+                height: rgb.height() as usize,
+                rgb: rgb.into_raw(),
+                pointer: shot.pointer.map(|[x, y]| (x as f32 / width as f32, y as f32 / height as f32)),
+                seq,
+            };
+            // A stop that arrived during the capture has already cleared the view.
+            if self.stop.load(Ordering::Relaxed) {
+                break;
+            }
+            lock(&self.view).frame = Some(frame);
+            (self.repaint)();
+            std::thread::sleep(MIRROR_INTERVAL.saturating_sub(began.elapsed()));
+        }
+        Ok(())
+    }
+}
+
+/// A point field of a tool input, as a fraction of the screenshot it refers to.
+fn point(input: &Value, field: &str, size: (u32, u32)) -> Option<(f32, f32)> {
+    let point = input.get(field)?.as_array()?;
+    let (x, y) = (point.first()?.as_f64()?, point.get(1)?.as_f64()?);
+    Some((x as f32 / size.0 as f32, y as f32 / size.1 as f32))
+}
+
+/// One line for the activity list, such as `left_click [400, 250]`.
+fn describe(name: &str, input: &Value) -> String {
+    let detail = match name {
+        "type" => input.get("text").and_then(Value::as_str).map(|text| {
+            let mut short: String = text.chars().take(60).collect();
+            if text.chars().count() > 60 {
+                short.push('…');
+            }
+            format!("{short:?}")
+        }),
+        _ if input.as_object().is_some_and(|o| !o.is_empty()) => Some(
+            input
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(key, value)| match key.as_str() {
+                    "coordinate" | "text" | "region" => value.to_string(),
+                    key => format!("{key}={value}"),
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
+    };
+    match detail {
+        Some(detail) => format!("{name} {detail}"),
+        None => name.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn describes_calls() {
+        assert_eq!(describe("screenshot", &json!({})), "screenshot");
+        assert_eq!(describe("left_click", &json!({"coordinate": [400, 250]})), "left_click [400,250]");
+        assert_eq!(describe("key", &json!({"text": "ctrl+s"})), "key \"ctrl+s\"");
+        assert_eq!(describe("type", &json!({"text": "hi"})), "type \"hi\"");
+        let long = describe("type", &json!({"text": "x".repeat(100)}));
+        assert!(long.ends_with("…\"") && long.chars().count() < 80);
+    }
+
+    #[test]
+    fn points_become_fractions() {
+        assert_eq!(point(&json!({"coordinate": [683, 384]}), "coordinate", (1366, 768)), Some((0.5, 0.5)));
+        assert_eq!(point(&json!({}), "coordinate", (1366, 768)), None);
+    }
+}

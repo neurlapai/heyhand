@@ -1,0 +1,148 @@
+//! Pairing with a short code. The agent shows its address and a code; the app
+//! asks for both and gets the pairing (certificate fingerprint and token) from
+//! the agent itself.
+//!
+//! A short code cannot be sent or hashed for the other side to check: whoever
+//! sits between the two could try every code against what it saw. So the two
+//! sides run SPAKE2, a key exchange that gives them the same key only if they
+//! used the same code, and gives anyone else one guess per attempt. Each side
+//! then proves it has the key, over the fingerprint of the certificate the
+//! connection used, which ties the code to this connection.
+
+use anyhow::{anyhow, Result};
+use sha2::{Digest, Sha256};
+use spake2::{Ed25519Group, Identity, Password, Spake2};
+
+/// Digits in a code.
+pub const CODE_DIGITS: usize = 8;
+
+const APP: &[u8] = b"heyhand";
+const AGENT: &[u8] = b"heyhand-agent";
+
+/// Which end of the pairing this is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    /// The controller, which starts.
+    App,
+    Agent,
+}
+
+/// One side of a key exchange in progress.
+pub struct Exchange(Spake2<Ed25519Group>);
+
+impl Exchange {
+    /// Starts an exchange for `code`. The bytes go to the other side.
+    pub fn start(code: &str, side: Side) -> (Self, Vec<u8>) {
+        let password = Password::new(normalize(code));
+        let (app, agent) = (Identity::new(APP), Identity::new(AGENT));
+        let (state, message) = match side {
+            Side::App => Spake2::start_a(&password, &app, &agent),
+            Side::Agent => Spake2::start_b(&password, &app, &agent),
+        };
+        (Self(state), message)
+    }
+
+    /// Takes the other side's bytes and gives the key. The keys of the two
+    /// sides are equal only if their codes were.
+    pub fn finish(self, their_message: &[u8]) -> Result<Vec<u8>> {
+        self.0.finish(their_message).map_err(|_| anyhow!("the other side sent a malformed pairing message"))
+    }
+}
+
+/// What `side` sends to show it has `key`, for the connection whose
+/// certificate has `fingerprint`.
+pub fn proof(key: &[u8], side: Side, fingerprint: &[u8; 32]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"rcu pairing proof v1");
+    hash.update(match side {
+        Side::App => APP,
+        Side::Agent => AGENT,
+    });
+    hash.update(fingerprint);
+    hash.update(key);
+    hash.finalize().into()
+}
+
+/// A code as typed, without the spaces and dashes people add.
+pub fn normalize(code: &str) -> String {
+    code.chars().filter(|c| !c.is_whitespace() && *c != '-').collect()
+}
+
+/// Whether `code` has the shape of a code.
+pub fn is_code(code: &str) -> bool {
+    let code = normalize(code);
+    code.len() == CODE_DIGITS && code.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A new random code.
+pub fn generate() -> Result<String> {
+    let limit = 10u32.pow(CODE_DIGITS as u32);
+    loop {
+        let mut bytes = [0u8; 4];
+        getrandom::getrandom(&mut bytes).map_err(|e| anyhow!("no random source: {e}"))?;
+        let n = u32::from_le_bytes(bytes);
+        // Drop the top of the range, so every code is equally likely.
+        if n < u32::MAX - u32::MAX % limit {
+            return Ok(format!("{:0width$}", n % limit, width = CODE_DIGITS));
+        }
+    }
+}
+
+/// A code in two groups, as shown to people.
+pub fn display(code: &str) -> String {
+    let code = normalize(code);
+    match code.len() {
+        CODE_DIGITS => format!("{} {}", &code[..CODE_DIGITS / 2], &code[CODE_DIGITS / 2..]),
+        _ => code,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(app_code: &str, agent_code: &str) -> (Vec<u8>, Vec<u8>) {
+        let (app, to_agent) = Exchange::start(app_code, Side::App);
+        let (agent, to_app) = Exchange::start(agent_code, Side::Agent);
+        (app.finish(&to_app).unwrap(), agent.finish(&to_agent).unwrap())
+    }
+
+    #[test]
+    fn the_same_code_gives_the_same_key() {
+        let (app, agent) = keys("1234 5678", "12345678");
+        assert_eq!(app, agent);
+        let fingerprint = [7u8; 32];
+        assert_eq!(proof(&app, Side::App, &fingerprint), proof(&agent, Side::App, &fingerprint));
+    }
+
+    #[test]
+    fn a_wrong_code_gives_different_keys() {
+        let (app, agent) = keys("12345678", "12345679");
+        assert_ne!(app, agent);
+    }
+
+    #[test]
+    fn a_proof_is_for_one_side_and_one_certificate() {
+        let (key, _) = keys("12345678", "12345678");
+        let proof_here = proof(&key, Side::App, &[1; 32]);
+        assert_ne!(proof_here, proof(&key, Side::Agent, &[1; 32]), "cannot be echoed back");
+        assert_ne!(proof_here, proof(&key, Side::App, &[2; 32]), "cannot be moved to another connection");
+    }
+
+    #[test]
+    fn garbage_is_refused() {
+        let (app, _) = Exchange::start("12345678", Side::App);
+        assert!(app.finish(b"not a point").is_err());
+    }
+
+    #[test]
+    fn codes_are_eight_digits() {
+        for _ in 0..50 {
+            let code = generate().unwrap();
+            assert!(is_code(&code), "{code}");
+        }
+        assert!(is_code("1234-5678") && is_code(" 1234 5678 "));
+        assert!(!is_code("1234567") && !is_code("1234567a") && !is_code("heyhand://x"));
+        assert_eq!(display("12345678"), "1234 5678");
+    }
+}
