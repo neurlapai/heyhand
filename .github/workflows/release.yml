@@ -1,0 +1,188 @@
+# Builds Heyhand for Linux, Windows and macOS when something is merged into
+# prod, and publishes the builds as the GitHub release `v<version>`, where
+# installed copies look for updates. The version is the one in Cargo.toml.
+#
+# Publishing needs the release key (see "Publishing a release" in the README):
+#   - its public half in crates/heyhand-update/release-key.txt
+#   - its secret half in the repository secret HEYHAND_RELEASE_KEY
+# Without the secret the builds are only attached to the run.
+#
+# Started by hand from the Actions page, it builds and publishes nothing.
+name: Release
+
+on:
+  push:
+    branches: [prod]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: read
+        name: Read the version and see that it is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version $version" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$GITHUB_EVENT_NAME" = push ] && gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error file=Cargo.toml::Version $version is already released. Raise version in Cargo.toml: installed copies only take a higher one."
+            exit 1
+          fi
+
+  # Linux and Windows are built in the containers of scripts/cargo and
+  # scripts/build-windows, the same way as on a developer's machine.
+  linux:
+    name: Linux
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            .cache/cargo-home/registry
+            .cache/cargo-home/git
+            target
+          key: release-linux-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-linux-
+      - name: Build
+        run: scripts/cargo build --release -p heyhand-app -p heyhand-agent -p heyhand-host -p heyhand-cli
+      - name: Name the builds
+        run: |
+          mkdir dist
+          cp target/release/heyhand dist/heyhand-app-linux-x86_64
+          cp target/release/heyhand-agent dist/heyhand-agent-linux-x86_64
+          cp target/release/heyhand-host dist/heyhand-host-linux-x86_64
+          cp target/release/heyhand-cli dist/heyhand-cli-linux-x86_64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/
+          if-no-files-found: error
+
+  windows:
+    name: Windows
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            .cache/cargo-home/registry
+            .cache/cargo-home/git
+            target
+          key: release-windows-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-windows-
+      - name: Build
+        run: scripts/build-windows
+      - name: Name the builds
+        run: |
+          mkdir dist
+          from=target/x86_64-pc-windows-gnu/release
+          cp $from/heyhand.exe dist/heyhand-app-windows-x86_64.exe
+          cp $from/heyhand-agent.exe dist/heyhand-agent-windows-x86_64.exe
+          cp $from/heyhand-host.exe dist/heyhand-host-windows-x86_64.exe
+          cp $from/heyhand-cli.exe dist/heyhand-cli-windows-x86_64.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/
+          if-no-files-found: error
+
+  # The apps are signed for no one in particular (ad hoc): a Mac asks before
+  # opening a downloaded one, and for its permissions again after each update.
+  macos:
+    name: macOS
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: |
+          scripts/bundle-macos
+          cargo build --release -p heyhand-cli -p heyhand-host
+      - name: Name the builds
+        run: |
+          mkdir dist
+          ditto -c -k --keepParent "target/macos/Heyhand.app" dist/heyhand-app-macos-aarch64.zip
+          ditto -c -k --keepParent "target/macos/Heyhand Agent.app" dist/heyhand-agent-macos-aarch64.zip
+          cp target/release/heyhand-host dist/heyhand-host-macos-aarch64
+          cp target/release/heyhand-cli dist/heyhand-cli-macos-aarch64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    if: github.event_name == 'push'
+    needs: [version, linux, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      RELEASE_KEY: ${{ secrets.HEYHAND_RELEASE_KEY }}
+    steps:
+      - name: See whether there is a release key
+        id: key
+        run: |
+          if [ -n "$RELEASE_KEY" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Nothing was published: the secret HEYHAND_RELEASE_KEY is not set. The builds are attached to this run."
+          fi
+      - uses: actions/checkout@v7
+        if: steps.key.outputs.present
+      - uses: actions/download-artifact@v8
+        if: steps.key.outputs.present
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Install Rust
+        if: steps.key.outputs.present
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        if: steps.key.outputs.present
+      - name: Describe and sign the release
+        if: steps.key.outputs.present
+        run: |
+          key="$RUNNER_TEMP/release.key"
+          (umask 077 && printf '%s\n' "$RELEASE_KEY" > "$key")
+          trap 'rm -f "$key"' EXIT
+          cargo run --release -p heyhand-release -- manifest --key "$key" --version "$VERSION" \
+            --out dist dist/heyhand-app-* dist/heyhand-agent-*
+      - name: Publish the release
+        if: steps.key.outputs.present
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Heyhand $VERSION" --generate-notes
+          echo "Published v$VERSION" >> "$GITHUB_STEP_SUMMARY"

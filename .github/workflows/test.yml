@@ -28,7 +28,7 @@ jobs:
           - { name: macOS, os: macos-latest }
           - { name: Windows, os: windows-latest }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install what the Linux build needs
         if: runner.os == 'Linux'
         run: |
@@ -46,3 +46,22 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests
         run: cargo test --workspace
+
+  # A pull request into prod becomes a release, and installed copies only take
+  # a version higher than their own.
+  version:
+    name: Version
+    if: github.base_ref == 'prod'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: See that the version is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error file=Cargo.toml::Version $version is already released. Raise version in Cargo.toml before merging into prod."
+            exit 1
+          fi
+          echo "Version $version is new."
