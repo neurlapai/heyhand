@@ -117,6 +117,7 @@ fn run() -> Result<()> {
             let asked = ctx.clone();
             lock(&devices).wake_with(move || {
                 asked.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                asked.send_viewport_cmd(egui::ViewportCommand::Focus);
                 asked.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
                 asked.request_repaint();
             });
@@ -149,6 +150,7 @@ fn run() -> Result<()> {
                 texture: None,
                 shown: None,
                 ring: None,
+                always: false,
                 started: Instant::now(),
             }))
         }),
@@ -191,6 +193,8 @@ struct App {
     shown: Option<(u64, u64)>,
     /// Where the pointer is drawn, as a fraction of the display.
     ring: Option<(f32, f32)>,
+    /// Whether the box that stops the asking is ticked in the request on show.
+    always: bool,
     started: Instant,
 }
 
@@ -295,56 +299,61 @@ impl App {
         (color, words.to_owned())
     }
 
-    /// The requests of AIs to be let onto a computer, for the user to answer.
-    fn requests(&mut self, ui: &mut egui::Ui, rows: &[Row]) {
-        for row in rows {
-            let Some((ai, reason)) = &row.asking else { continue };
-            egui::Frame::new()
-                .fill(SELECTED)
-                .stroke(egui::Stroke::new(1., CYAN.gamma_multiply(0.55)))
-                .corner_radius(14)
-                .inner_margin(egui::Margin::symmetric(16, 12))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.add(self.brand.glyph(Icon::Lock, 22., CYAN));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.;
-                            if ui.add_sized([92., 36.], heyhand_ui::primary("Allow")).clicked() {
-                                lock(&self.devices).answer(row.id, true, false);
-                            }
-                            if ui
-                                .add_sized([112., 36.], egui::Button::new("Always allow"))
-                                .on_hover_text(format!(
-                                    "Allow, and from now on let an AI use {} without asking. You can change this in the computer's menu.",
-                                    row.label
-                                ))
-                                .clicked()
-                            {
-                                lock(&self.devices).answer(row.id, true, true);
-                            }
-                            if ui.add_sized([72., 36.], egui::Button::new("Deny")).clicked() {
-                                lock(&self.devices).answer(row.id, false, false);
-                            }
-                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                                ui.spacing_mut().item_spacing.y = 2.;
-                                let title = match &row.ai {
-                                    Some(current) => format!("{ai} wants to use {} in place of {current}", row.label),
-                                    None => format!("{ai} wants to use {}", row.label),
-                                };
-                                ui.add(egui::Label::new(text(&title, Weight::Bold, 15.)).truncate()).on_hover_text(&title);
-                                let detail = match reason {
-                                    Some(reason) => reason.clone(),
-                                    None => "It will see the screen and use the mouse and keyboard.".to_owned(),
-                                };
-                                ui.add(egui::Label::new(text(&detail, Weight::Medium, 13.).color(MUTED)).truncate())
-                                    .on_hover_text(&detail);
-                            });
-                        });
-                    });
-                });
-            ui.add_space(6.);
-        }
+    /// Puts the request of an AI to be let onto a computer to the user, in a
+    /// dialog over the window that stays until it is answered. One at a time.
+    fn request_dialog(&mut self, ctx: &egui::Context) {
+        let rows = lock(&self.devices).rows();
+        let Some((row, ai, reason)) =
+            rows.iter().find_map(|row| row.asking.as_ref().map(|(ai, reason)| (row, ai, reason)))
+        else {
+            self.always = false;
+            return;
+        };
+        // Only an answer closes it: a press beside it or Escape must not decide for the user.
+        dialog(ctx, "access-request", 380., |ui| {
+            ui.horizontal(|ui| {
+                ui.add(self.brand.glyph(Icon::Lock, 22., CYAN));
+                ui.label(text("Allow access?", Weight::Bold, 20.));
+            });
+            ui.add(egui::Label::new(text(format!("{ai} wants to use {}", row.label), Weight::SemiBold, 16.)).wrap());
+            if let Some(current) = &row.ai {
+                ui.add(egui::Label::new(text(format!("It takes the place of {current}."), Weight::Medium, 14.)).wrap());
+            }
+            if let Some(reason) = reason {
+                egui::Frame::new().fill(SELECTED).corner_radius(12).inner_margin(egui::Margin::symmetric(12, 10)).show(
+                    ui,
+                    |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(text(format!("“{reason}”"), Weight::Medium, 14.)).wrap());
+                    },
+                );
+            }
+            ui.add(
+                egui::Label::new(
+                    text(
+                        "It will see that computer's screen and use its mouse and keyboard until it is done or you end its access.",
+                        Weight::Medium,
+                        13.,
+                    )
+                    .color(MUTED),
+                )
+                .wrap(),
+            );
+            ui.checkbox(&mut self.always, text("Don't ask again for this computer", Weight::Medium, 13.))
+                .on_hover_text("You can turn asking back on in the computer's menu.");
+            ui.add_space(4.);
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
+                if ui.add_sized([width, 40.], egui::Button::new("Deny").corner_radius(20)).clicked() {
+                    lock(&self.devices).answer(row.id, false, false);
+                    self.always = false;
+                }
+                if ui.add_sized([width, 40.], heyhand_ui::primary("Allow")).clicked() {
+                    lock(&self.devices).answer(row.id, true, self.always);
+                    self.always = false;
+                }
+            });
+        });
     }
 
     fn device_menu(&mut self, ui: &mut egui::Ui, row: &Row) {
@@ -792,12 +801,6 @@ impl App {
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 8)))
             .show_separator_line(false)
             .show(ui, |ui| self.toolbar(ui, row));
-        if rows.iter().any(|row| row.asking.is_some()) {
-            egui::Panel::top("mirror-requests")
-                .frame(egui::Frame::new())
-                .show_separator_line(false)
-                .show(ui, |ui| self.requests(ui, &rows));
-        }
         let Some(row) = row else {
             (self.selected, self.texture, self.shown, self.ring) = (None, None, None, None);
             self.empty(ui, None);
@@ -936,6 +939,7 @@ impl App {
         self.connect_ai.show(ui.ctx(), &self.brand, &self.mcp_url);
         self.add_dialog(ui.ctx());
         self.forget_dialog(ui.ctx());
+        self.request_dialog(ui.ctx());
     }
 }
 
