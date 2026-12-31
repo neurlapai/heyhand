@@ -7,6 +7,7 @@
 
 mod notice;
 mod overlay;
+mod password;
 
 use eframe::egui;
 use heyhand_host::{Config, Event, Server};
@@ -99,7 +100,7 @@ impl Activity {
             // The window reads the code when it draws.
             Event::NewCode { .. } => {}
             Event::PairingLocked { minutes } => {
-                self.note(format!("Too many wrong codes: no code is accepted for {minutes} min"), true)
+                self.note(format!("Too many wrong tries: no code or password is accepted for {minutes} min"), true)
             }
         }
         self.overlay.set_controllers(&named(&self.computers()));
@@ -202,7 +203,7 @@ fn main() {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(TITLE)
         .with_app_id("heyhand-agent")
-        .with_inner_size([440.0, 680.0])
+        .with_inner_size([440.0, 720.0])
         .with_min_inner_size([380.0, 460.0]);
     if let Some(icon) = heyhand_ui::icon(Product::Agent) {
         viewport = viewport.with_icon(icon);
@@ -220,6 +221,7 @@ fn main() {
                 started: Instant::now(),
                 copied: None,
                 reveal: None,
+                password: Default::default(),
                 quitting: false,
             }))
         }),
@@ -254,6 +256,7 @@ struct App {
     copied: Option<Instant>,
     /// Until when the code is uncovered while someone is connected.
     reveal: Option<Instant>,
+    password: password::PasswordPanel,
     quitting: bool,
 }
 
@@ -364,7 +367,7 @@ impl App {
                 // is connected, the code for the next one stays covered.
                 if let Some(left) = server.pairing_locked() {
                     let minutes = left.as_secs().div_ceil(60);
-                    chip(ui, AMBER, &format!("Locked for {minutes} min after wrong codes"));
+                    chip(ui, AMBER, &format!("Locked for {minutes} min after wrong tries"));
                     ui.ctx().request_repaint_after(Duration::from_secs(5));
                 } else if controlled && !shown {
                     ui.label(text("••••  ••••", Weight::ExtraBold, 32.0).color(FAINT));
@@ -392,6 +395,8 @@ impl App {
                 )
                 .wrap(),
             );
+            ui.add_space(8.0);
+            self.password.show(ui, server, controlled);
         });
         let paused = server.paused();
         ui.columns(2, |columns| {

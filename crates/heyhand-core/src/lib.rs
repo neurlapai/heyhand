@@ -54,6 +54,10 @@ pub enum Request {
     Pair {
         version: u32,
         message: String,
+        /// Whether the exchange was started with the code or with the
+        /// agent's password.
+        #[serde(default)]
+        with: code::Secret,
     },
     /// Follows `Pair`: proof that the controller has the key. The host answers
     /// with [`Response::Paired`] and closes.
