@@ -1,0 +1,99 @@
+# Builds the programs for Linux, Windows and macOS when something is merged
+# into prod, and keeps them as files attached to the run. It can also be
+# started by hand from the Actions page.
+name: Build
+
+on:
+  push:
+    branches: [prod]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Linux and Windows are built in the containers of scripts/cargo and
+  # scripts/build-windows, the same way as on a developer's machine.
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .cache/cargo-home/registry
+            .cache/cargo-home/git
+            target
+          key: build-linux-${{ hashFiles('Cargo.lock') }}
+          restore-keys: build-linux-
+      - name: Build
+        run: scripts/cargo build --release -p heyhand-app -p heyhand-agent -p heyhand-host -p heyhand-cli
+      - name: Pack
+        run: |
+          mkdir -p dist/heyhand
+          cp target/release/heyhand target/release/heyhand-agent target/release/heyhand-host target/release/heyhand-cli dist/heyhand/
+          tar -C dist -czf heyhand-linux-x86_64.tar.gz heyhand
+      - uses: actions/upload-artifact@v4
+        with:
+          name: heyhand-linux-x86_64
+          path: heyhand-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  windows:
+    name: Windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            .cache/cargo-home/registry
+            .cache/cargo-home/git
+            target
+          key: build-windows-${{ hashFiles('Cargo.lock') }}
+          restore-keys: build-windows-
+      - name: Build
+        run: scripts/build-windows
+      - uses: actions/upload-artifact@v4
+        with:
+          name: heyhand-windows-x86_64
+          path: |
+            target/x86_64-pc-windows-gnu/release/heyhand.exe
+            target/x86_64-pc-windows-gnu/release/heyhand-agent.exe
+            target/x86_64-pc-windows-gnu/release/heyhand-host.exe
+            target/x86_64-pc-windows-gnu/release/heyhand-cli.exe
+          if-no-files-found: error
+
+  # The apps are signed for no one in particular (ad hoc), so a Mac that
+  # downloads them asks before opening them and for the permissions again.
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: |
+          scripts/bundle-macos
+          cargo build --release -p heyhand-cli -p heyhand-host
+      - name: Pack
+        run: |
+          cp target/release/heyhand-cli target/release/heyhand-host target/macos/
+          ditto -c -k --keepParent target/macos heyhand-macos-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: heyhand-macos-arm64
+          path: heyhand-macos-arm64.zip
+          if-no-files-found: error
