@@ -221,7 +221,8 @@ reachable (port forwarding, a VPN or the SSH tunnel); there is no relay.
 
 ## Use it with an AI
 
-1. On the remote computer, open `heyhand-agent`. It shows an address and a code.
+1. On the remote computer, open `heyhand-agent`. On macOS, grant the requested permissions
+   in Privacy & Security before the address, one-time code, and pairing link appear.
 2. On your computer, open `heyhand`, choose **Add a computer**, enter the address and code and press
    **Connect**. The remote screen appears in the window. The computer stays
    in the list, and next time it connects by itself with no code.

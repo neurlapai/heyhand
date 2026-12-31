@@ -380,7 +380,6 @@ fn permissions(ui: &mut egui::Ui, brand: &Brand, missing: &[Permission]) {
             heyhand_host::ask_for_permissions();
         }
     });
-    ui.ctx().request_repaint_after(Duration::from_secs(2));
 }
 
 impl App {
@@ -390,9 +389,15 @@ impl App {
             Ok(server) if server.paused() => {
                 (AMBER, "Control paused", "No one can control this computer or pair with it until you resume.")
             }
-            Ok(_) if !missing.is_empty() => {
-                (AMBER, "Permissions needed", "Turn on Heyhand Agent in Privacy & Security.")
-            }
+            Ok(_) if !missing.is_empty() => (
+                AMBER,
+                "Permissions needed",
+                if controlled {
+                    "Turn on Heyhand Agent in Privacy & Security."
+                } else {
+                    "Turn on Heyhand Agent in Privacy & Security to see your pairing details."
+                },
+            ),
             Ok(_) if controlled => {
                 (GREEN, "Control active", "Connected computers can see your screen and use your mouse and keyboard.")
             }
@@ -545,7 +550,7 @@ impl App {
         }
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui, server: &Server, controlled: bool) {
+    fn controls(&mut self, ui: &mut egui::Ui, server: &Server, controlled: bool, show_pairing: bool) {
         let paused = server.paused();
         let toggle = ui
             .horizontal(|ui| {
@@ -562,6 +567,8 @@ impl App {
                     toggle
                 } else if paused {
                     ui.add_sized([ui.available_width(), 46.], self.brand.action(Icon::Play, "Allow control")).clicked()
+                } else if !show_pairing {
+                    ui.add_sized([ui.available_width(), 46.], self.brand.action(Icon::Pause, "Pause control")).clicked()
                 } else {
                     self.copy_link(ui, server, width - 46.);
                     let button = egui::Button::image(self.brand.glyph(Icon::Pause, 18., TEXT)).corner_radius(24);
@@ -607,7 +614,7 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    fn panel(&mut self, ctx: &egui::Context) {
+    fn panel(&mut self, ctx: &egui::Context, show_pairing: bool) {
         let Some(panel) = self.panel else { return };
         let controlled = !lock(&self.activity).peers.is_empty();
         let closed = dialog(ctx, "agent-panel", 306., |ui| {
@@ -620,12 +627,12 @@ impl App {
             self.brand.dialog_title(ui, title);
             match panel {
                 Panel::Settings => {
-                    if let Ok(server) = &self.server {
+                    if let Some(server) = self.server.as_ref().ok().filter(|_| show_pairing) {
                         self.password.show(ui, &self.brand, server, controlled);
+                        ui.add_space(2.);
                     }
-                    ui.add_space(2.);
                     ui.spacing_mut().item_spacing.y = 3.;
-                    if self.server.is_ok()
+                    if show_pairing
                         && controlled
                         && self.brand.menu_row(ui, Icon::Plus, "Pair another computer", RowStyle::Navigate).clicked()
                     {
@@ -708,25 +715,38 @@ impl App {
             (activity.computers(), activity.since, activity.gesture)
         };
         let controlled = !computers.is_empty();
-        if !controlled {
+        // Use one permission snapshot for the main view, footer and any open dialog.
+        let missing = if self.server.is_ok() { heyhand_host::missing_permissions() } else { Vec::new() };
+        let show_pairing = self.server.is_ok() && missing.is_empty();
+        if cfg!(target_os = "macos") && self.server.is_ok() {
+            // Notice a grant or revocation even while the window is idle.
+            ui.ctx().request_repaint_after(Duration::from_secs(2));
+        }
+        if !controlled || !show_pairing {
             self.reveal = None;
-            if matches!(self.panel, Some(Panel::Pair | Panel::Stop)) {
+            if matches!(self.panel, Some(Panel::Pair)) {
                 self.panel = None;
             }
-        } else {
+        }
+        if !controlled && matches!(self.panel, Some(Panel::Stop)) {
+            self.panel = None;
+        }
+        if controlled || !show_pairing {
             self.password = Default::default();
+        }
+        if !show_pairing {
+            self.copied = None;
         }
         let edge = |top, bottom| egui::Frame::new().inner_margin(egui::Margin { left: 28, right: 28, top, bottom });
         egui::Panel::bottom("foot").frame(edge(6, 14)).show_separator_line(false).show(ui, |ui| self.foot(ui));
         // Keep the emergency controls visible at minimum height or with permission prompts.
-        let missing = if self.server.is_ok() { heyhand_host::missing_permissions() } else { Vec::new() };
         let compact = ui.available_height() < 525. || !missing.is_empty();
         if compact {
             if let Ok(server) = self.server.clone() {
                 egui::Panel::bottom("fixed-controls")
                     .frame(edge(8, 8))
                     .show_separator_line(false)
-                    .show(ui, |ui| self.controls(ui, &server, controlled));
+                    .show(ui, |ui| self.controls(ui, &server, controlled, show_pairing));
             }
         }
         // Leave a gutter between the floating scroll bar and the right edge of the controls.
@@ -753,12 +773,12 @@ impl App {
                     Ok(server) => {
                         if let Some(since) = since {
                             self.session(ui, &computers, since.elapsed(), gesture, server.paused());
-                        } else {
+                        } else if show_pairing {
                             self.pairing_details(ui, &server, false);
                         }
                         if !compact {
                             ui.add_space(18.);
-                            self.controls(ui, &server, controlled);
+                            self.controls(ui, &server, controlled, show_pairing);
                         }
                     }
                 }
@@ -766,7 +786,7 @@ impl App {
                 self.activity(ui, bottom, controlled);
             });
         });
-        self.panel(ui.ctx());
+        self.panel(ui.ctx(), show_pairing);
     }
 }
 
