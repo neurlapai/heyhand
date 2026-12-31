@@ -112,6 +112,20 @@ fn run() -> Result<()> {
         options,
         Box::new(move |cc| {
             let (ctx, used) = (cc.egui_ctx.clone(), devices.clone());
+            // A request is the user's to answer wherever the window is, also
+            // minimized, when it draws nothing by itself.
+            let asked = ctx.clone();
+            lock(&devices).wake_with(move || {
+                asked.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                asked.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
+                asked.request_repaint();
+            });
+            // Access runs out whether or not the window is drawn.
+            let timed = devices.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(20));
+                lock(&timed).expire();
+            });
             // An update does not install itself in the middle of the AI's work.
             let (busy, repaint) = (move || lock(&used).ai_at_work(), move || ctx.request_repaint());
             let updater = heyhand_update::Updater::start(heyhand_update::Product::App, &config_dir, busy, repaint);
@@ -265,14 +279,71 @@ impl App {
         }
     }
 
-    fn state(row: &Row) -> (egui::Color32, &'static str) {
-        match (&row.status, row.on) {
+    fn state(row: &Row) -> (egui::Color32, String) {
+        let (color, words) = match (&row.status, row.on) {
             (_, false) => (FAINT, "Disconnected"),
             (Status::RemotePaused, _) => (AMBER, "Paused remotely"),
             (Status::Retrying(_), _) => (RED, "Retrying…"),
             _ if row.paused => (AMBER, "Agent paused"),
-            (Status::Connected { .. }, _) => (GREEN, "Connected"),
+            _ if row.asking.is_some() => (AMBER, "Access requested"),
+            (Status::Connected { .. }, _) => match &row.ai {
+                Some(ai) => return (CYAN, format!("In use by {ai}")),
+                None => (GREEN, "Ready"),
+            },
             _ => (AMBER, "Connecting…"),
+        };
+        (color, words.to_owned())
+    }
+
+    /// The requests of AIs to be let onto a computer, for the user to answer.
+    fn requests(&mut self, ui: &mut egui::Ui, rows: &[Row]) {
+        for row in rows {
+            let Some((ai, reason)) = &row.asking else { continue };
+            egui::Frame::new()
+                .fill(SELECTED)
+                .stroke(egui::Stroke::new(1., CYAN.gamma_multiply(0.55)))
+                .corner_radius(14)
+                .inner_margin(egui::Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.add(self.brand.glyph(Icon::Lock, 22., CYAN));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.;
+                            if ui.add_sized([92., 36.], heyhand_ui::primary("Allow")).clicked() {
+                                lock(&self.devices).answer(row.id, true, false);
+                            }
+                            if ui
+                                .add_sized([112., 36.], egui::Button::new("Always allow"))
+                                .on_hover_text(format!(
+                                    "Allow, and from now on let an AI use {} without asking. You can change this in the computer's menu.",
+                                    row.label
+                                ))
+                                .clicked()
+                            {
+                                lock(&self.devices).answer(row.id, true, true);
+                            }
+                            if ui.add_sized([72., 36.], egui::Button::new("Deny")).clicked() {
+                                lock(&self.devices).answer(row.id, false, false);
+                            }
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.spacing_mut().item_spacing.y = 2.;
+                                let title = match &row.ai {
+                                    Some(current) => format!("{ai} wants to use {} in place of {current}", row.label),
+                                    None => format!("{ai} wants to use {}", row.label),
+                                };
+                                ui.add(egui::Label::new(text(&title, Weight::Bold, 15.)).truncate()).on_hover_text(&title);
+                                let detail = match reason {
+                                    Some(reason) => reason.clone(),
+                                    None => "It will see the screen and use the mouse and keyboard.".to_owned(),
+                                };
+                                ui.add(egui::Label::new(text(&detail, Weight::Medium, 13.).color(MUTED)).truncate())
+                                    .on_hover_text(&detail);
+                            });
+                        });
+                    });
+                });
+            ui.add_space(6.);
         }
     }
 
@@ -291,6 +362,25 @@ impl App {
                     self.connect(row.id, ui.ctx());
                 }
                 ui.close();
+            }
+            if let Some(ai) = &row.ai {
+                if self
+                    .brand
+                    .menu_row(ui, Icon::Close, "End AI access", RowStyle::Action)
+                    .on_hover_text(format!("Take {} back from {ai}.", row.label))
+                    .clicked()
+                {
+                    lock(&self.devices).end_access(row.id);
+                    ui.close();
+                }
+            }
+            if self
+                .brand
+                .menu_row(ui, Icon::Lock, "Ask before AI access", RowStyle::Toggle(!row.open))
+                .on_hover_text("When this is off, an AI that asks for this computer gets it without you being asked.")
+                .clicked()
+            {
+                lock(&self.devices).set_open(row.id, !row.open);
             }
             if self.brand.menu_row(ui, Icon::Edit, "Rename", RowStyle::Action).clicked() {
                 self.renaming = Some((row.id, row.given.clone()));
@@ -372,7 +462,11 @@ impl App {
                     label.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.;
                         heyhand_ui::dot(ui, color, 3.);
-                        ui.add(egui::Label::new(text(words, Weight::Medium, 12.).color(MUTED)).selectable(false));
+                        ui.add(
+                            egui::Label::new(text(&words, Weight::Medium, 12.).color(MUTED))
+                                .truncate()
+                                .selectable(false),
+                        );
                     });
                     if response.on_hover_text(&row.address).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.select(row.id);
@@ -623,16 +717,21 @@ impl App {
             Status::RemotePaused if row.on => "Resume control in Heyhand Agent on the remote computer.".into(),
             Status::Retrying(error) if row.on => format!("{error} · Retrying…"),
             _ if row.paused => "Agent control paused".into(),
-            _ if connected && gesture.active() => format!("Agent is controlling {}", row.label),
-            _ if connected => format!("Ready for agent control · {}", row.label),
-            _ => words.into(),
+            _ if connected && row.asking.is_some() => "An AI is waiting for your answer".into(),
+            _ if connected => match &row.ai {
+                Some(ai) if gesture.active() => format!("{ai} is controlling {}", row.label),
+                Some(ai) => format!("{ai} has access to {}", row.label),
+                None if row.open => format!("Ready · an AI can use {} without asking", row.label),
+                None => format!("Ready · an AI has to ask before it uses {}", row.label),
+            },
+            _ => words.clone(),
         };
         ui.horizontal(|ui| {
             self.brand.indicator(ui, gesture, !connected || row.paused);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if connected {
                     heyhand_ui::dot(ui, color, 3.);
-                    ui.add(egui::Label::new(text(words, Weight::Medium, 12.).color(MUTED)).selectable(false));
+                    ui.add(egui::Label::new(text(&words, Weight::Medium, 12.).color(MUTED)).selectable(false));
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(
@@ -693,6 +792,12 @@ impl App {
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 8)))
             .show_separator_line(false)
             .show(ui, |ui| self.toolbar(ui, row));
+        if rows.iter().any(|row| row.asking.is_some()) {
+            egui::Panel::top("mirror-requests")
+                .frame(egui::Frame::new())
+                .show_separator_line(false)
+                .show(ui, |ui| self.requests(ui, &rows));
+        }
         let Some(row) = row else {
             (self.selected, self.texture, self.shown, self.ring) = (None, None, None, None);
             self.empty(ui, None);
@@ -798,6 +903,7 @@ impl eframe::App for App {
         }
         self.finish_pairing(ui.ctx());
         lock(&self.devices).learn_names();
+        lock(&self.devices).expire();
         let top_padding = self.brand.background(ui, frame);
         self.layout(ui, top_padding);
     }

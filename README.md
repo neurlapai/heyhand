@@ -201,13 +201,22 @@ minimizes the window, since whoever controls the computer can reach it too;
 **Settings → Quit agent** stops the agent. **Stop control** asks you to
 confirm before quitting.
 
+A paired computer that connects can see the screen, and the agent's window
+says **Connected** with its address. That alone is not control: nothing uses
+the mouse or keyboard until an AI is let on at the other end (see
+[Letting an AI on](#letting-an-ai-on)). From then on the computer counts as
+controlled, and the agent says from which address and by what, such as
+`192.168.1.5 using Claude Code`. A controller that does not say what acts
+through it, such as an earlier version of the app, counts as controlling from
+its first action.
+
 While the computer is controlled, the agent marks its screen for whoever sits
 at it: a glow moves around the edges of the screen, and a pointer in the shape
 of the Heyhand symbol follows the controller's pointer and ripples when it
 presses a button. Both go
 when the controller disconnects or control is paused. When control begins, the
 agent's window minimizes and a message at the top of the screen says that the
-computer is being controlled and from which address; after a few seconds it
+computer is being controlled, from which address and by which AI; after a few seconds it
 shrinks to a pill that stays, with a **Pause** button (**Resume** while
 paused). Pressing the rest of it brings the agent's window back. Clicks pass
 through all of these, and the AI sees the screen without them. Only the mouse
@@ -258,7 +267,8 @@ reachable (port forwarding, a VPN or the SSH tunnel); there is no relay.
    For manual setup, choose **Other MCP client** and paste the URL into your AI’s MCP settings.
    Each option includes your private token. Keep the copied text and your shell history private.
 
-4. Ask the AI to do something on the remote computer, and watch it in the app.
+4. Ask the AI to do something on the remote computer. The first time it asks for the computer,
+   press **Allow** in the app (see below), and watch it work.
 
 The MCP URL works only from your own computer, stays the same between runs,
 and its last part is a secret: anything that has it can control the remote
@@ -270,6 +280,40 @@ computer while you keep watching its screen. An action already running can
 finish. **Resume agent** allows commands again. This pause applies only to
 the current client session. To block all controllers, pause on the Agent
 itself. The client hides the mirror until the remote user resumes control.
+
+### Letting an AI on
+
+A connected computer is **Ready**, and no AI can use it yet. The AI first
+calls the `request_access` tool, and the app shows who is asking, for which
+computer and, if the AI said, what for. The window asks for your attention
+while a request waits.
+
+- **Allow** lets that AI use the computer. The remote computer starts showing
+  that it is controlled, and by what.
+- **Always allow** does the same and stops asking for that computer: from then
+  on an AI that asks gets it at once. **Ask before AI access** in the
+  computer's menu turns the question back on.
+- **Deny** refuses, and the AI is told that you declined.
+
+One AI has a computer at a time. A second one that asks while the first is at
+work there (it made a call in the last minute) is always put to you, also with
+asking turned off, and allowing it takes the computer from the first. With
+asking turned off, one that went quiet without giving the computer back, as an
+AI program that was closed does, is replaced without a question. Access ends when the AI calls `release_access`, when
+its program closes the MCP session, when you choose **End AI access** in the
+computer's menu or disconnect the computer, and by itself after 15 minutes
+without a call. The remote computer then goes back to **Connected**.
+
+The name shown comes from the AI's program, which gives it when it connects
+(Claude Code, Codex and others do), and from the `name` the AI may give in
+`request_access`. Both are what the other side says about itself: a label for
+you to read, which decides nothing. What decides is the MCP URL, which only a
+program you gave it to can use, and your answer.
+
+A request waits for your answer for 45 seconds per call, because programs
+that run an AI give up on a tool after about a minute. After that the AI is
+told that you have not answered and asks again; the request stays in the
+window meanwhile.
 
 ### Several remote computers
 
@@ -288,7 +332,8 @@ needs neither.
 pairs from the command line and prints the pairing
 link, which the other `heyhand-cli` commands take in `--remote` or `HEYHAND_REMOTE`.
 
-`heyhand-cli mcp` is the same MCP server over stdio, with no mirror:
+`heyhand-cli mcp` is the same MCP server over stdio, with no mirror. There is
+no window to ask in, so `request_access` is granted at once there:
 
 ```sh
 claude mcp add heyhand -e HEYHAND_REMOTE='heyhand://...' -- /path/to/heyhand-cli mcp
@@ -316,6 +361,8 @@ converts every point to the remote display.
 | Tool | Input |
 | --- | --- |
 | `list_devices` | none: the computers and their names |
+| `request_access` | `name`: what the AI is called (optional), `reason`: what it is about to do (optional). Asks the user; the tools below are refused until it is granted |
+| `release_access` | none: gives the computer back |
 | `screenshot` | none |
 | `zoom` | `region`: `[x0, y0, x1, y1]` |
 | `left_click`, `right_click`, `middle_click`, `double_click`, `triple_click` | `coordinate` (optional), `text`: modifiers to hold (optional) |
@@ -392,6 +439,8 @@ misdirect it.
 
 - Prefer a dedicated machine, VM or container for the host, logged in to
   nothing the task does not need.
+- Leave **Ask before AI access** on for a computer that matters, so that
+  nothing starts there without your answer.
 - Use `heyhand-cli run --confirm` when actions have real effects.
 - The host logs every action it performs, except typed text, which may be a
   password. It refuses points outside the display, long holds and very large

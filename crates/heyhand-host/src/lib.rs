@@ -94,8 +94,12 @@ impl Default for Config {
 /// at this machine.
 #[derive(Clone, Debug)]
 pub enum Event {
+    /// A paired controller opened a connection. `controller` names who acts
+    /// through it, if the controller said; a connection without one may only
+    /// be there to watch the screen.
     Connected {
         peer: String,
+        controller: Option<String>,
     },
     Disconnected {
         peer: String,
@@ -417,8 +421,8 @@ fn serve(tcp: TcpStream, tls: Arc<ServerConfig>, shared: &Shared, id: u64, peer:
     tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let mut stream = StreamOwned::new(ServerConnection::new(tls)?, tcp);
 
-    match read_json(&mut stream, MAX_REQUEST_FRAME)? {
-        Request::Hello { version, token: given }
+    let controller = match read_json(&mut stream, MAX_REQUEST_FRAME)? {
+        Request::Hello { version, token: given, controller }
             if heyhand_core::constant_time_eq(given.as_bytes(), shared.token().as_bytes()) =>
         {
             if version != PROTOCOL_VERSION {
@@ -435,6 +439,7 @@ fn serve(tcp: TcpStream, tls: Arc<ServerConfig>, shared: &Shared, id: u64, peer:
                 name: computer_name(),
             };
             write_json(&mut stream, &hello)?;
+            controller.as_deref().and_then(controller_name)
         }
         Request::Pair { version, message, with } => return pair(&mut stream, shared, version, &message, with, peer),
         _ => {
@@ -443,8 +448,8 @@ fn serve(tcp: TcpStream, tls: Arc<ServerConfig>, shared: &Shared, id: u64, peer:
             write_json(&mut stream, &Response::Error { message: "wrong token".into() })?;
             bail!("refused: wrong token");
         }
-    }
-    (shared.notify)(Event::Connected { peer: peer.to_owned() });
+    };
+    (shared.notify)(Event::Connected { peer: peer.to_owned(), controller });
     // A controller may be idle for a long time between requests.
     stream.sock.set_read_timeout(None)?;
 
@@ -857,6 +862,18 @@ fn load_identity(dir: &Path, reset: bool) -> Result<Identity> {
     }
     let read = |path: &Path| std::fs::read(path).with_context(|| format!("cannot read {}", path.display()));
     Ok(Identity { cert: read(&cert)?, key: read(&key)?, token: String::from_utf8(read(&token)?)?.trim().to_owned() })
+}
+
+/// The most characters of a controller's name that are shown.
+const CONTROLLER_NAME_MAX: usize = 40;
+
+/// A controller's name as it is shown here: on one line and not too long. It
+/// is what the other side says of itself, so it is a label and nothing more.
+fn controller_name(given: &str) -> Option<String> {
+    let name: String = given.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let name: String =
+        name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(CONTROLLER_NAME_MAX).collect();
+    Some(name.trim().to_owned()).filter(|name| !name.is_empty())
 }
 
 /// What this computer calls itself, for controllers to show: its host name

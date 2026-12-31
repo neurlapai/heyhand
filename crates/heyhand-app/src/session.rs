@@ -99,6 +99,8 @@ pub struct Session {
     view: SharedView,
     /// The connection the AI's actions use. Made on first use and after a loss.
     computer: Mutex<Option<Computer>>,
+    /// The AI that was let onto the remote computer, which is told its name.
+    controller: Mutex<Option<String>>,
     stop: Arc<AtomicBool>,
     paused: AtomicBool,
     repaint: Box<dyn Fn() + Send + Sync>,
@@ -112,6 +114,7 @@ impl Session {
             pairing,
             view,
             computer: Mutex::new(None),
+            controller: Mutex::new(None),
             paused: AtomicBool::new(false),
             stop: Arc::new(AtomicBool::new(false)),
             repaint: Box::new(repaint),
@@ -130,6 +133,38 @@ impl Session {
         view.gesture = Default::default();
         view.click = None;
         drop(view);
+        (self.repaint)();
+    }
+
+    /// Lets `ai` act on the remote computer, or with `None` lets nobody. The
+    /// connection its actions use is closed either way: the next one says who
+    /// acts, and with nobody the remote computer stops showing that it is
+    /// controlled. This does not wait for the network or for a running command.
+    pub fn set_controller(&self, ai: Option<&str>) {
+        *lock(&self.controller) = ai.map(str::to_owned);
+        if let Ok(mut slot) = self.computer.try_lock() {
+            *slot = None;
+        }
+        if ai.is_none() {
+            lock(&self.view).gesture = Default::default();
+        }
+        (self.repaint)();
+    }
+
+    /// Opens the connection for the AI's actions now, so that the remote
+    /// computer shows who controls it before the first action. A failure is
+    /// left for that action to report.
+    pub fn warm(&self) {
+        let Some(controller) = lock(&self.controller).clone() else { return };
+        let mut slot = lock(&self.computer);
+        if slot.is_none() && !self.paused() && !self.stop.load(Ordering::Relaxed) {
+            *slot = Computer::connect_as(&self.pairing, AI_EDGE, Some(&controller)).ok();
+        }
+    }
+
+    /// Notes something about the AI's access in the activity list.
+    pub fn note(&self, text: String, failed: bool) {
+        lock(&self.view).log(text, failed);
         (self.repaint)();
     }
 
@@ -171,10 +206,15 @@ impl Session {
             drop(slot);
             return Err(self.refused(name, input));
         }
+        // Only an AI the user let on acts here; what it is called is told to the remote computer.
+        let Some(controller) = lock(&self.controller).clone() else {
+            return Err(anyhow!("no AI has access to this computer: call `request_access` first"));
+        };
+        let controller = Some(controller);
         let result = (|| {
             let computer = match &mut *slot {
                 Some(computer) => computer,
-                None => slot.insert(Computer::connect(&self.pairing, AI_EDGE)?),
+                None => slot.insert(Computer::connect_as(&self.pairing, AI_EDGE, controller.as_deref())?),
             };
             if self.paused() || self.stop.load(Ordering::Relaxed) {
                 return Err(anyhow!("agent control was interrupted in Heyhand"));
@@ -184,7 +224,9 @@ impl Session {
             Ok((output, size))
         })();
         // A dead connection would fail every later call too; connect again next time.
+        // So would one whose AI lost its access, or was replaced, during the call.
         if self.paused()
+            || *lock(&self.controller) != controller
             || result.as_ref().is_err_and(|e: &anyhow::Error| e.to_string().contains("lost the connection"))
         {
             *slot = None;

@@ -86,7 +86,8 @@ fn main() -> Result<()> {
     }
     let remote = cli.remote.ok_or_else(|| anyhow!("give the pairing URL with --remote or in HEYHAND_REMOTE"))?;
     let pairing = Pairing::parse(&remote)?;
-    let connect = || Computer::connect(&pairing, cli.max_edge);
+    // The agent shows this name to whoever sits at the remote computer.
+    let connect = || Computer::connect_as(&pairing, cli.max_edge, Some("heyhand-cli"));
 
     match cli.command {
         Command::Info => {

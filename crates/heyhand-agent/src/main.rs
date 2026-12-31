@@ -40,6 +40,10 @@ struct Line {
 struct Activity {
     /// One entry per open connection.
     peers: Vec<String>,
+    /// The connections something acts through, each with what it is called
+    /// if the other side said. A connection that only watches is not one.
+    acting: Vec<(String, Option<String>)>,
+    /// When control began, while there is any.
     since: Option<Instant>,
     gesture: Gesture,
     log: VecDeque<Line>,
@@ -80,13 +84,39 @@ impl Activity {
         seen
     }
 
+    /// Who controls this computer now: each computer once, with what acts
+    /// from it, such as `192.168.1.5 using Claude Code`. `None` while
+    /// nothing does, also when computers are connected and only watch.
+    fn controllers(&self) -> Option<String> {
+        let mut seen: Vec<(&str, Option<&str>)> = Vec::new();
+        for (peer, name) in &self.acting {
+            match seen.iter_mut().find(|(address, _)| *address == computer(peer)) {
+                Some((_, known)) => *known = known.or(name.as_deref()),
+                None => seen.push((computer(peer), name.as_deref())),
+            }
+        }
+        let described: Vec<String> = seen
+            .iter()
+            .map(|(address, name)| match name {
+                Some(name) => format!("{address} using {name}"),
+                None => (*address).to_owned(),
+            })
+            .collect();
+        Some(named(&described)).filter(|who| !who.is_empty())
+    }
+
     fn on_event(&mut self, event: Event) {
-        let was_controlled = !self.peers.is_empty();
+        let was_controlled = !self.acting.is_empty();
         match event {
             // A controlling app holds several connections: report the computer once.
-            Event::Connected { peer } => {
+            Event::Connected { peer, controller } => {
                 if !self.has(&peer) {
                     self.note(format!("{} connected", computer(&peer)), false);
+                }
+                // A connection that names who acts through it is control from its first moment.
+                if let Some(name) = controller {
+                    self.note(format!("{name} took control from {}", computer(&peer)), false);
+                    self.acting.push((peer.clone(), Some(name)));
                 }
                 self.peers.push(peer);
             }
@@ -94,15 +124,24 @@ impl Activity {
                 if let Some(index) = self.peers.iter().position(|p| *p == peer) {
                     self.peers.remove(index);
                 }
+                if let Some(index) = self.acting.iter().position(|(p, _)| *p == peer) {
+                    let (_, name) = self.acting.remove(index);
+                    let who = name.unwrap_or_else(|| computer(&peer).to_owned());
+                    self.note(format!("{who} no longer controls this computer"), false);
+                }
                 if !self.has(&peer) {
                     self.note(format!("{} disconnected", computer(&peer)), false);
                 }
             }
-            Event::Action { summary, watching, studying, pressing, .. } => {
+            Event::Action { peer, summary, watching, studying, pressing, .. } => {
                 // A screenshot the AI asked for is the AI at work, even if it only looks.
                 if studying || !watching {
                     self.gesture.trigger();
                     self.acted = Some(Instant::now());
+                    // A controller that does not say who acts still controls once it does.
+                    if !self.acting.iter().any(|(p, _)| *p == peer) && self.peers.contains(&peer) {
+                        self.acting.push((peer, None));
+                    }
                 }
                 if pressing {
                     self.overlay.pressed();
@@ -120,17 +159,18 @@ impl Activity {
                 self.note(format!("Too many wrong tries: no code or password is accepted for {minutes} min"), true)
             }
         }
-        if self.peers.is_empty() {
+        let who = self.controllers();
+        if who.is_none() {
             self.since = None;
             self.gesture = Gesture::default();
         } else if !was_controlled {
             self.since = Some(Instant::now());
         }
-        self.overlay.set_controllers(&named(&self.computers()));
+        self.overlay.set_controllers(who.as_deref().unwrap_or_default());
         if let Some(ctx) = &self.ctx {
             // The screen itself now says that it is controlled: the window
             // gets out of the controller's way. Pressing the message brings it back.
-            if !was_controlled && !self.peers.is_empty() && self.overlay.shows_message() {
+            if !was_controlled && who.is_some() && self.overlay.shows_message() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
             ctx.request_repaint();
@@ -417,7 +457,10 @@ fn permissions(ui: &mut egui::Ui, brand: &Brand, missing: &[Permission]) {
 }
 
 impl App {
-    fn status(&self, ui: &mut egui::Ui, controlled: bool, missing: &[Permission]) {
+    /// `connected` says whether a paired computer is connected, `who` what controls this one.
+    fn status(&self, ui: &mut egui::Ui, connected: &[String], who: Option<&str>, missing: &[Permission]) {
+        let controlled = !connected.is_empty();
+        let words;
         let (color, title, detail) = match &self.server {
             Err(_) if self.opening.is_some() || self.unasked => (
                 AMBER,
@@ -443,8 +486,16 @@ impl App {
                     "Turn on Heyhand Agent in Privacy & Security to see your pairing details."
                 },
             ),
+            Ok(_) if who.is_some() => {
+                words = format!("{} can see your screen and use your mouse and keyboard.", who.unwrap_or_default());
+                (GREEN, "Control active", words.as_str())
+            }
             Ok(_) if controlled => {
-                (GREEN, "Control active", "Connected computers can see your screen and use your mouse and keyboard.")
+                words = format!(
+                    "{} can see your screen. Nothing uses your mouse or keyboard until an AI is let on from there.",
+                    named(connected)
+                );
+                (CYAN, "Connected", words.as_str())
             }
             Ok(_) => (
                 CYAN,
@@ -461,7 +512,7 @@ impl App {
         if self.server.is_ok() {
             permissions(ui, &self.brand, missing);
         }
-        if controlled {
+        if who.is_some() {
             if self.overlay.failed() {
                 ui.add_space(4.0);
                 ui.colored_label(
@@ -580,12 +631,24 @@ impl App {
         self.pairing(ui, &address, code, server.paused());
     }
 
-    fn session(&self, ui: &mut egui::Ui, computers: &[String], elapsed: Duration, gesture: Gesture, paused: bool) {
+    /// The computers that are connected, while none of them controls this one.
+    fn standby(&self, ui: &mut egui::Ui, computers: &[String], paused: bool) {
         caption(ui, if computers.len() > 1 { "Connected computers" } else { "Connected computer" });
         ui.horizontal(|ui| {
             ui.add(self.brand.glyph(Icon::Monitor, 20., MUTED));
             ui.add(egui::Label::new(text(named(computers), Weight::SemiBold, 19.)).truncate())
                 .on_hover_text(computers.join("\n"));
+        });
+        let words =
+            if paused { "Remote input is blocked." } else { "Standing by · no AI is controlling this computer" };
+        ui.label(text(words, Weight::Medium, 13.).color(FAINT));
+    }
+
+    fn session(&self, ui: &mut egui::Ui, who: &str, elapsed: Duration, gesture: Gesture, paused: bool) {
+        caption(ui, "Controlled by");
+        ui.horizontal(|ui| {
+            ui.add(self.brand.glyph(Icon::Monitor, 20., MUTED));
+            ui.add(egui::Label::new(text(who, Weight::SemiBold, 19.)).truncate()).on_hover_text(who);
         });
         ui.add_space(10.);
         caption(ui, "Session time");
@@ -779,9 +842,9 @@ impl App {
     }
 
     fn layout(&mut self, ui: &mut egui::Ui, top_padding: i8) {
-        let (computers, since, gesture) = {
+        let (computers, who, since, gesture) = {
             let activity = lock(&self.activity);
-            (activity.computers(), activity.since, activity.gesture)
+            (activity.computers(), activity.controllers(), activity.since, activity.gesture)
         };
         let controlled = !computers.is_empty();
         if self.unasked {
@@ -860,15 +923,17 @@ impl App {
                     });
                 });
                 ui.add_space(if compact { 6. } else { 30. });
-                self.status(ui, controlled, &missing);
+                self.status(ui, &computers, who.as_deref(), &missing);
                 ui.add_space(if compact { 6. } else { 22. });
                 match self.server.clone() {
                     Err(_) if self.opening.is_some() || self.unasked => {}
                     Ok(server) if server.stopped().is_some() => self.share_again(ui, &server),
                     Err(error) => self.failure(ui, error),
                     Ok(server) => {
-                        if let Some(since) = since {
-                            self.session(ui, &computers, since.elapsed(), gesture, server.paused());
+                        if let (Some(since), Some(who)) = (since, &who) {
+                            self.session(ui, who, since.elapsed(), gesture, server.paused());
+                        } else if controlled {
+                            self.standby(ui, &computers, server.paused());
                         } else if show_pairing {
                             self.pairing_details(ui, &server, false);
                         }
@@ -947,22 +1012,40 @@ mod tests {
     }
 
     fn connected(peer: &str) -> Event {
-        Event::Connected { peer: peer.into() }
+        Event::Connected { peer: peer.into(), controller: None }
     }
 
     #[test]
-    fn a_computer_with_two_connections_is_reported_once() {
+    fn a_connected_computer_controls_only_once_something_acts_from_it() {
         let mut activity = Activity::default();
+        // The connection that mirrors the screen: connected, and nothing more.
         activity.on_event(connected("192.168.1.5:50000"));
+        assert_eq!(activity.computers(), ["192.168.1.5"]);
+        assert!(activity.controllers().is_none() && activity.since.is_none());
+        // The one an AI was let onto says so.
+        activity
+            .on_event(Event::Connected { peer: "192.168.1.5:50001".into(), controller: Some("Claude Code".into()) });
+        assert_eq!(activity.controllers().as_deref(), Some("192.168.1.5 using Claude Code"));
         let since = activity.since.unwrap();
-        activity.on_event(connected("192.168.1.5:50001"));
-        activity.on_event(Event::Disconnected { peer: "192.168.1.5:50000".into() });
-        assert_eq!(activity.since, Some(since));
-        assert_eq!(activity.log.len(), 1, "still connected through the other one");
         activity.on_event(Event::Disconnected { peer: "192.168.1.5:50001".into() });
-        assert!(activity.since.is_none());
+        assert!(activity.controllers().is_none() && activity.since.is_none());
+        assert_eq!(activity.computers(), ["192.168.1.5"], "still connected through the other one");
+        activity.on_event(Event::Connected { peer: "192.168.1.5:50002".into(), controller: Some("Codex".into()) });
+        assert!(activity.since.unwrap() >= since);
+        activity.on_event(Event::Disconnected { peer: "192.168.1.5:50002".into() });
+        activity.on_event(Event::Disconnected { peer: "192.168.1.5:50000".into() });
         let lines: Vec<&str> = activity.log.iter().map(|l| l.text.as_str()).collect();
-        assert_eq!(lines, ["192.168.1.5 connected", "192.168.1.5 disconnected"]);
+        assert_eq!(
+            lines,
+            [
+                "192.168.1.5 connected",
+                "Claude Code took control from 192.168.1.5",
+                "Claude Code no longer controls this computer",
+                "Codex took control from 192.168.1.5",
+                "Codex no longer controls this computer",
+                "192.168.1.5 disconnected"
+            ]
+        );
     }
 
     #[test]
@@ -979,12 +1062,14 @@ mod tests {
         activity.on_event(connected("10.0.0.2:1"));
         activity.log.clear();
         activity.on_event(action("Look at the screen", true));
-        assert!(!activity.gesture.active());
+        assert!(!activity.gesture.active() && activity.controllers().is_none());
+        // A controller that does not say who acts controls from its first action.
         activity.on_event(action("Press ctrl+s", false));
         assert!(activity.gesture.active());
+        assert_eq!(activity.controllers().as_deref(), Some("10.0.0.2"));
         activity.on_event(Event::Disconnected { peer: "10.0.0.2:1".into() });
-        assert!(!activity.gesture.active());
-        assert_eq!(activity.log.len(), 2);
+        assert!(!activity.gesture.active() && activity.controllers().is_none());
+        assert_eq!(activity.log.len(), 3);
         assert_eq!(activity.log[0].text, "Press ctrl+s");
     }
 
