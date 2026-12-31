@@ -32,6 +32,7 @@ pub enum Status {
     },
     /// The connection failed or dropped; the session keeps trying.
     Retrying(String),
+    RemotePaused,
 }
 
 pub struct Frame {
@@ -55,13 +56,27 @@ pub struct View {
     pub status: Status,
     pub frame: Option<Frame>,
     pub log: VecDeque<LogLine>,
+    pub gesture: heyhand_ui::Gesture,
     /// The AI's latest click: where, as a fraction of the display, and when.
     pub click: Option<((f32, f32), Instant)>,
 }
 
 impl View {
     pub fn new() -> Self {
-        Self { status: Status::Disconnected, frame: None, log: VecDeque::new(), click: None }
+        Self {
+            gesture: Default::default(),
+            status: Status::Disconnected,
+            frame: None,
+            log: VecDeque::new(),
+            click: None,
+        }
+    }
+
+    fn remote_paused(&mut self) {
+        self.status = Status::RemotePaused;
+        self.frame = None;
+        self.gesture = Default::default();
+        self.click = None;
     }
 
     fn log(&mut self, text: String, failed: bool) {
@@ -85,6 +100,7 @@ pub struct Session {
     /// The connection the AI's actions use. Made on first use and after a loss.
     computer: Mutex<Option<Computer>>,
     stop: Arc<AtomicBool>,
+    paused: AtomicBool,
     repaint: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -96,6 +112,7 @@ impl Session {
             pairing,
             view,
             computer: Mutex::new(None),
+            paused: AtomicBool::new(false),
             stop: Arc::new(AtomicBool::new(false)),
             repaint: Box::new(repaint),
         });
@@ -110,27 +127,58 @@ impl Session {
         let mut view = lock(&self.view);
         view.status = Status::Disconnected;
         view.frame = None;
+        view.gesture = Default::default();
+        view.click = None;
         drop(view);
+        (self.repaint)();
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    /// The human can still watch the mirror. Close the input connection on pause
+    /// to release held buttons, without blocking the UI on a running tool.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+        if paused {
+            if let Ok(mut slot) = self.computer.try_lock() {
+                *slot = None;
+            }
+            lock(&self.view).gesture = Default::default();
+        }
         (self.repaint)();
     }
 
     /// Runs one of the AI's tool calls and records it for the window.
     pub fn run_tool(&self, name: &str, input: &Value) -> Result<Output> {
+        // Reject calls made during a pause even if an earlier command is still finishing.
+        if self.paused() {
+            return Err(anyhow!("agent control is paused in Heyhand"));
+        }
+        let mut slot = lock(&self.computer);
         if self.stop.load(Ordering::Relaxed) {
             return Err(anyhow!("the app is not connected to a remote computer"));
         }
-        let mut slot = lock(&self.computer);
+        if self.paused() {
+            return Err(anyhow!("agent control is paused in Heyhand"));
+        }
         let result = (|| {
             let computer = match &mut *slot {
                 Some(computer) => computer,
                 None => slot.insert(Computer::connect(&self.pairing, AI_EDGE)?),
             };
+            if self.paused() || self.stop.load(Ordering::Relaxed) {
+                return Err(anyhow!("agent control was interrupted in Heyhand"));
+            }
             let size = computer.screenshot_size();
             let output = computer.execute(name, input)?;
             Ok((output, size))
         })();
         // A dead connection would fail every later call too; connect again next time.
-        if result.as_ref().is_err_and(|e: &anyhow::Error| e.to_string().contains("lost the connection")) {
+        if self.paused()
+            || result.as_ref().is_err_and(|e: &anyhow::Error| e.to_string().contains("lost the connection"))
+        {
             *slot = None;
         }
         drop(slot);
@@ -138,6 +186,9 @@ impl Session {
         let mut view = lock(&self.view);
         match &result {
             Ok((_, size)) => {
+                if !self.paused() && !self.stop.load(Ordering::Relaxed) {
+                    view.gesture.trigger();
+                }
                 if name.contains("click") {
                     if let Some(at) = point(input, "coordinate", *size) {
                         view.click = Some((at, Instant::now()));
@@ -172,12 +223,32 @@ impl Session {
     fn mirror_once(&self) -> Result<()> {
         let mut conn = Connection::connect(&self.pairing)?;
         let (width, height) = (conn.info().width, conn.info().height);
-        lock(&self.view).status = Status::Connected { name: conn.info().name.clone(), width, height };
+        let connected = Status::Connected { name: conn.info().name.clone(), width, height };
+        let mut remote_paused = false;
         let mut seq = lock(&self.view).frame.as_ref().map_or(0, |f| f.seq);
         while !self.stop.load(Ordering::Relaxed) {
             let began = Instant::now();
             // Without the pointer: the window draws its own where the host says it is.
-            let shot = conn.screenshot(None, Some((MIRROR_EDGE, MIRROR_EDGE)), false, ImageFormat::Jpeg, false)?;
+            let shot = match conn.screenshot(None, Some((MIRROR_EDGE, MIRROR_EDGE)), false, ImageFormat::Jpeg, false) {
+                Ok(shot) => shot,
+                Err(error) if error.to_string() == heyhand_core::CONTROL_PAUSED => {
+                    // Reconnecting here would repeatedly dismiss the Agent window
+                    // and reset the timer while the owner decides when to resume.
+                    if !remote_paused {
+                        let mut view = lock(&self.view);
+                        if self.stop.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        view.remote_paused();
+                        drop(view);
+                        remote_paused = true;
+                        (self.repaint)();
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let format = match shot.format {
                 ImageFormat::Jpeg => image::ImageFormat::Jpeg,
                 ImageFormat::Png => image::ImageFormat::Png,
@@ -191,11 +262,17 @@ impl Session {
                 pointer: shot.pointer.map(|[x, y]| (x as f32 / width as f32, y as f32 / height as f32)),
                 seq,
             };
+            let mut view = lock(&self.view);
             // A stop that arrived during the capture has already cleared the view.
             if self.stop.load(Ordering::Relaxed) {
                 break;
             }
-            lock(&self.view).frame = Some(frame);
+            if view.status != connected {
+                view.status = connected.clone();
+            }
+            remote_paused = false;
+            view.frame = Some(frame);
+            drop(view);
             (self.repaint)();
             std::thread::sleep(MIRROR_INTERVAL.saturating_sub(began.elapsed()));
         }
@@ -244,6 +321,17 @@ fn describe(name: &str, input: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn remote_pause_clears_the_mirror_and_indicator() {
+        let mut view = View::new();
+        view.frame = Some(Frame { width: 1, height: 1, rgb: vec![0; 3], pointer: None, seq: 1 });
+        view.gesture.trigger();
+        view.click = Some(((0., 0.), Instant::now()));
+        view.remote_paused();
+        assert!(view.status == Status::RemotePaused);
+        assert!(view.frame.is_none() && view.click.is_none() && !view.gesture.active());
+    }
 
     #[test]
     fn describes_calls() {

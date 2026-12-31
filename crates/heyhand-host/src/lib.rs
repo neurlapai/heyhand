@@ -437,7 +437,7 @@ fn pair(
         bail!("protocol version {version} is not supported");
     }
     if shared.paused.load(Ordering::Relaxed) {
-        let message = "control is paused at the remote computer: someone there has to resume it".into();
+        let message = heyhand_core::CONTROL_PAUSED.into();
         write_json(stream, &Response::Error { message })?;
         bail!("refused to pair while paused");
     }
@@ -520,7 +520,7 @@ fn serve_requests(
             bail!("forgotten");
         }
         if shared.paused.load(Ordering::Relaxed) {
-            let message = "control is paused at the remote computer: someone there has to resume it".into();
+            let message = heyhand_core::CONTROL_PAUSED.into();
             write_json(stream, &Response::Error { message })?;
             continue;
         }

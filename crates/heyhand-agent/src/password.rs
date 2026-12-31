@@ -30,7 +30,7 @@ impl PasswordPanel {
         if controlled {
             (self.typing, self.reveal, self.error) = (None, None, None);
         }
-        caption(ui, "PASSWORD");
+        caption(ui, "Pairing password");
         let saved = server.password();
         let note = |ui: &mut egui::Ui, words: &str| {
             ui.add(egui::Label::new(egui::RichText::new(words).size(12.0).color(FAINT)).wrap());

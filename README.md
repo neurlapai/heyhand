@@ -142,8 +142,8 @@ learns nothing about the code from a wrong one, and the lockout keeps the
 tries few. It is still eight digits: on a network you do not trust, keep the
 agent closed when you are not using it.
 
-**Set a password** gives the agent a password of your own, for connecting
-without reading a code off its screen. It is optional and off until you set
+In **Settings**, choose **Set a password** to connect without reading a
+code from the agent’s screen. It is optional and off until you set
 one. It works in place of the code in the app's **Code or password** field,
 and unlike the code it stays the same until you change or remove it in the
 agent's window. It has at least eight characters and something other than
@@ -161,12 +161,18 @@ known.
 anyone who has it can control that desktop, so treat it like a password; the
 window never displays it.
 
-The window lists who is connected and what they do. **Pause control** refuses
+The window shows the connected computers and session time. The Heyhand
+cursor moves when a controller acts or asks for a screenshot. The continuous
+screen preview leaves it at rest. During a session, use **Settings → Pair
+another computer** to reveal a new one-time code.
+
+**Pause control** (or **Pause agent** during a session) refuses
 every action, and pairing, until someone at the computer resumes it. **Forget
 all computers** ends every computer's access: connections close, the pairing
 link changes, and each computer needs the code again. The close button only
 minimizes the window, since whoever controls the computer can reach it too;
-**Quit agent** stops the agent.
+**Settings → Quit agent** stops the agent. **Stop control** asks you to
+confirm before quitting.
 
 While the computer is controlled, the agent marks its screen for whoever sits
 at it: a glow moves around the edges of the screen, and a pointer in the shape
@@ -216,10 +222,10 @@ reachable (port forwarding, a VPN or the SSH tunnel); there is no relay.
 ## Use it with an AI
 
 1. On the remote computer, open `heyhand-agent`. It shows an address and a code.
-2. On your computer, open `heyhand`, enter the address and the code and press
+2. On your computer, open `heyhand`, choose **Add a computer**, enter the address and code and press
    **Connect**. The remote screen appears in the window. The computer stays
    in the list, and next time it connects by itself with no code.
-3. Give the AI the MCP URL shown in the app (**Copy URL**). For Claude Code,
+3. Choose **Connect your AI → Copy URL** and give the MCP URL to your AI. For Claude Code,
    **Copy Claude Code command** gives the whole line:
 
    ```sh
@@ -233,10 +239,16 @@ and its last part is a secret: anything that has it can control the remote
 computer while the app is connected. `heyhand --connect 'heyhand://...'` adds a
 computer and connects to it at startup, and `--mcp-port` changes the port.
 
+In the client, **Pause agent** blocks new AI commands on the selected
+computer while you keep watching its screen. An action already running can
+finish. **Resume agent** allows commands again. This pause applies only to
+the current client session. To block all controllers, pause on the Agent
+itself. The client hides the mirror until the remote user resumes control.
+
 ### Several remote computers
 
-**Add a computer** connects another agent; the app keeps any number connected
-at the same time, all behind the one MCP URL. Click a computer in the list to see
+Use **+** beside **Computers** to connect another agent. All connected
+computers share one MCP URL. Click a computer in the list to see
 its screen. Each one goes by the name its own system gives it, and **Rename** in
 its menu gives it a name of your own. **Forget this computer** removes it.
 
@@ -296,10 +308,10 @@ converts every point to the remote display.
 ## Updates
 
 Both apps look for a newer release when they start and every six hours after,
-at the project's GitHub releases. When there is one, the window says so and
-offers **Install and restart**. The version at the foot of the window opens a
-small menu to look right now and to choose **Install updates automatically**,
-which is off at first.
+at the project's GitHub releases. When there is one, the version at the foot
+of the window changes to **Update to …**. Select it to see release notes and
+**Install and restart**. The version menu also lets you check for updates
+and choose **Install updates automatically**, which is off at first.
 
 - An update is installed only if the release's manifest is signed with the
   release key the app was built with, the download has the size and SHA-256

@@ -13,6 +13,9 @@ pub mod tls;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
+/// Existing wire message for a deliberate pause. The mirror can wait on the same connection.
+pub const CONTROL_PAUSED: &str = "control is paused at the remote computer: someone there has to resume it";
+
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_PORT: u16 = 7890;
 /// The name both sides put in the TLS handshake. Trust comes from the pinned
