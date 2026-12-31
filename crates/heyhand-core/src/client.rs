@@ -1,6 +1,6 @@
 //! Blocking client for a `heyhand-host`.
 
-use crate::code::{proof, Exchange, Side};
+use crate::code::{proof, Exchange, Secret, Side};
 use crate::pairing::Pairing;
 use crate::{read_frame, read_json, write_json, ImageFormat, Request, Response};
 use crate::{MAX_RESPONSE_FRAME, PROTOCOL_VERSION, TLS_SERVER_NAME};
@@ -32,12 +32,10 @@ pub struct Screenshot {
     pub pointer: Option<[i32; 2]>,
 }
 
-/// Pairs with the agent at `host` using the code it shows, and returns what a
-/// controller needs to connect from then on.
+/// Pairs with the agent at `host` using the code it shows or the password
+/// set there, and returns what a controller needs to connect from then on.
 pub fn pair(host: &str, port: u16, code: &str) -> Result<Pairing> {
-    if !crate::code::is_code(code) {
-        bail!("the code is {} digits, shown in the agent's window", crate::code::CODE_DIGITS);
-    }
+    let with = Secret::of(code)?;
     let tcp = dial(host, port)?;
     let tls = ClientConnection::new(
         crate::tls::client_config_unpinned()?,
@@ -45,8 +43,8 @@ pub fn pair(host: &str, port: u16, code: &str) -> Result<Pairing> {
     )?;
     let mut stream = StreamOwned::new(tls, tcp);
 
-    let (exchange, message) = Exchange::start(code, Side::App);
-    let pair = Request::Pair { version: PROTOCOL_VERSION, message: hex::encode(message) };
+    let (exchange, message) = Exchange::start_with(with, code, Side::App);
+    let pair = Request::Pair { version: PROTOCOL_VERSION, message: hex::encode(message), with };
     write_json(&mut stream, &pair).context("TLS handshake with the host failed")?;
     let theirs = match read_json(&mut stream, MAX_RESPONSE_FRAME).context("lost the connection to the host")? {
         Response::Pair { message } => hex::decode(message).context("the host sent a malformed pairing message")?,
@@ -73,9 +71,11 @@ pub fn pair(host: &str, port: u16, code: &str) -> Result<Pairing> {
             }
             Ok(Pairing { host: host.to_owned(), port, fingerprint, token })
         }
-        Response::Error { message } if message == "wrong code" => {
-            bail!("Wrong code. Check the code in the agent's window: it changes each time it is used")
-        }
+        Response::Error { message } if message == "wrong code" => match with {
+            Secret::Code => bail!("Wrong code. Check the code in the agent's window: it changes each time it is used"),
+            // An agent from before passwords takes whatever is sent for a code.
+            Secret::Password => bail!("Wrong password, or the agent on that computer has none set"),
+        },
         Response::Error { message } => bail!("{message}"),
         other => bail!("unexpected answer to pair: {other:?}"),
     }

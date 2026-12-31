@@ -142,6 +142,19 @@ learns nothing about the code from a wrong one, and the lockout keeps the
 tries few. It is still eight digits: on a network you do not trust, keep the
 agent closed when you are not using it.
 
+**Set a password** gives the agent a password of your own, for connecting
+without reading a code off its screen. It is optional and off until you set
+one. It works in place of the code in the app's **Code or password** field,
+and unlike the code it stays the same until you change or remove it in the
+agent's window. It has at least eight characters and something other than
+digits, so it is never taken for a code. It goes through the same key exchange
+as the code and counts toward the same lockout; wrong tries never change it.
+While someone is connected the window neither shows it nor lets it be changed.
+The agent keeps it in a file named `password` beside its certificate, readable
+by your user only; `heyhand-host` reads the same file from its own folder.
+**Forget all computers** leaves it as it is: change it yourself if it may be
+known.
+
 **Copy pairing link** gives the same fingerprint and token as one link,
 `heyhand://192.168.1.20:7890?fp=...&token=...`, for connecting without a code
 (scripts, or pasting into the app's address field). It does not change and
@@ -221,7 +234,8 @@ at startup, and `--mcp-port` changes the port.
 
 ### Without the window
 
-`heyhand-cli pair ADDRESS CODE` pairs from the command line and prints the pairing
+`heyhand-cli pair ADDRESS CODE` (or the agent's password in place of the code)
+pairs from the command line and prints the pairing
 link, which the other `heyhand-cli` commands take in `--remote` or `HEYHAND_REMOTE`.
 
 `heyhand-cli mcp` is the same MCP server over stdio, with no mirror:

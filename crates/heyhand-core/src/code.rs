@@ -15,6 +15,58 @@ use spake2::{Ed25519Group, Identity, Password, Spake2};
 
 /// Digits in a code.
 pub const CODE_DIGITS: usize = 8;
+/// The fewest and the most characters a password may have.
+pub const PASSWORD_MIN: usize = 8;
+pub const PASSWORD_MAX: usize = 128;
+
+/// What a controller pairs with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Secret {
+    /// The code the agent shows, which changes each time it is used.
+    #[default]
+    Code,
+    /// A password set at the agent, which stays until it is changed there.
+    Password,
+}
+
+impl Secret {
+    /// Which of the two `typed` is. A password is never all digits, so the
+    /// two cannot be mistaken for each other.
+    pub fn of(typed: &str) -> Result<Self> {
+        if is_code(typed) {
+            Ok(Self::Code)
+        } else if let Err(why) = check_password(typed.trim()) {
+            Err(anyhow!("enter the {CODE_DIGITS}-digit code the agent shows, or its password ({why})"))
+        } else {
+            Ok(Self::Password)
+        }
+    }
+
+    /// `typed` as both sides put it into the key exchange.
+    pub fn canonical(self, typed: &str) -> String {
+        match self {
+            Self::Code => normalize(typed),
+            Self::Password => typed.trim().to_owned(),
+        }
+    }
+}
+
+/// Says what is wrong with `password` as a password for an agent, if anything is.
+pub fn check_password(password: &str) -> std::result::Result<(), String> {
+    let length = password.chars().count();
+    if length < PASSWORD_MIN {
+        Err(format!("a password has at least {PASSWORD_MIN} characters"))
+    } else if length > PASSWORD_MAX {
+        Err(format!("a password has at most {PASSWORD_MAX} characters"))
+    } else if password.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || c == '-') {
+        Err("a password needs something other than digits, so it cannot be taken for a code".to_owned())
+    } else if password != password.trim() {
+        Err("a password cannot begin or end with a space".to_owned())
+    } else {
+        Ok(())
+    }
+}
 
 const APP: &[u8] = b"heyhand";
 const AGENT: &[u8] = b"heyhand-agent";
@@ -33,7 +85,12 @@ pub struct Exchange(Spake2<Ed25519Group>);
 impl Exchange {
     /// Starts an exchange for `code`. The bytes go to the other side.
     pub fn start(code: &str, side: Side) -> (Self, Vec<u8>) {
-        let password = Password::new(normalize(code));
+        Self::start_with(Secret::Code, code, side)
+    }
+
+    /// Starts an exchange for a code or a password.
+    pub fn start_with(kind: Secret, secret: &str, side: Side) -> (Self, Vec<u8>) {
+        let password = Password::new(kind.canonical(secret));
         let (app, agent) = (Identity::new(APP), Identity::new(AGENT));
         let (state, message) = match side {
             Side::App => Spake2::start_a(&password, &app, &agent),
@@ -127,6 +184,28 @@ mod tests {
         let proof_here = proof(&key, Side::App, &[1; 32]);
         assert_ne!(proof_here, proof(&key, Side::Agent, &[1; 32]), "cannot be echoed back");
         assert_ne!(proof_here, proof(&key, Side::App, &[2; 32]), "cannot be moved to another connection");
+    }
+
+    #[test]
+    fn a_password_is_told_from_a_code() {
+        assert_eq!(Secret::of("1234 5678").unwrap(), Secret::Code);
+        assert_eq!(Secret::of("correct horse").unwrap(), Secret::Password);
+        assert_eq!(Secret::of("1234567a").unwrap(), Secret::Password);
+        assert!(Secret::of("short").is_err());
+        assert!(Secret::of("123456789").is_err(), "nine digits are neither");
+        assert!(check_password("12345678").is_err() && check_password("1234-5678-90").is_err());
+        assert!(check_password(" padded pass").is_err());
+        assert!(check_password("pass word 1").is_ok(), "spaces inside are part of it");
+    }
+
+    #[test]
+    fn a_password_is_used_as_typed() {
+        let (app, to_agent) = Exchange::start_with(Secret::Password, " blue-sky 42 ", Side::App);
+        let (agent, to_app) = Exchange::start_with(Secret::Password, "blue-sky 42", Side::Agent);
+        assert_eq!(app.finish(&to_app).unwrap(), agent.finish(&to_agent).unwrap(), "only the ends are trimmed");
+        let (app, to_agent) = Exchange::start_with(Secret::Password, "bluesky42", Side::App);
+        let (agent, to_app) = Exchange::start_with(Secret::Password, "blue-sky 42", Side::Agent);
+        assert_ne!(app.finish(&to_app).unwrap(), agent.finish(&to_agent).unwrap(), "dashes and spaces count");
     }
 
     #[test]

@@ -181,7 +181,10 @@ impl App {
         if heyhand_core::code::normalize(&self.code).is_empty() {
             match self.saved.clone().filter(|saved| saved.host == host && saved.port == port) {
                 Some(pairing) => self.start(pairing, ctx),
-                None => self.error = Some("Enter the code shown in the agent's window on that computer".into()),
+                None => {
+                    self.error =
+                        Some("Enter the code shown in the agent's window on that computer, or its password".into())
+                }
             }
             return;
         }
@@ -258,10 +261,12 @@ impl App {
             }
             caption(ui, "ADDRESS");
             let address = ui.add_enabled(!busy, field(&mut self.address, "Shown in the agent's window"));
-            caption(ui, "CODE");
+            caption(ui, "CODE OR PASSWORD");
             let paired = self.saved.as_ref().is_some_and(|saved| saved.address() == self.address.trim());
-            let hint = if paired { "Not needed again" } else { "8 digits, shown by the agent" };
-            let code = ui.add_enabled(!busy, field(&mut self.code, hint));
+            let hint = if paired { "Not needed again" } else { "The agent's 8-digit code, or its password" };
+            // A code is used up at once and may be read; a password is covered.
+            let covered = self.code.chars().any(|c| !c.is_ascii_digit() && !c.is_whitespace() && c != '-');
+            let code = ui.add_enabled(!busy, field(&mut self.code, hint).password(covered));
             let entered = (address.lost_focus() || code.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.add_space(4.0);
             let wide = [ui.available_width(), 38.0];

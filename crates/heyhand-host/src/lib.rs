@@ -13,7 +13,7 @@ mod windows;
 mod x11;
 
 use anyhow::{anyhow, bail, Context, Result};
-use heyhand_core::code::{self, Exchange, Side};
+use heyhand_core::code::{self, Exchange, Secret, Side};
 use heyhand_core::pairing::Pairing;
 use heyhand_core::{fit, read_json, write_frame, write_json, Button, ImageFormat, Request, Response};
 use heyhand_core::{MAX_REQUEST_FRAME, PROTOCOL_VERSION};
@@ -143,6 +143,8 @@ struct Shared {
     code: Mutex<CodeState>,
     /// Held for the length of one attempt to pair.
     pair_gate: Mutex<()>,
+    /// A password controllers may pair with in place of the code, if one is set.
+    password: Mutex<Option<String>>,
     /// Called before and after a capture that must show the screen plain.
     around_capture: Mutex<Option<Arc<AroundCapture>>>,
 }
@@ -277,6 +279,7 @@ impl Server {
             fingerprint: pairing.fingerprint,
             code: Mutex::new(CodeState { code: code::generate()?, wrong: 0, locks: 0, locked_until: None }),
             pair_gate: Mutex::new(()),
+            password: Mutex::new(load_password(&state_dir)),
             around_capture: Mutex::new(None),
         });
         let for_listener = shared.clone();
@@ -331,6 +334,32 @@ impl Server {
         self.shared.replace_code(false)
     }
 
+    /// Sets the password controllers may pair with in place of the code, or
+    /// with `None` takes it away. Unlike the code it stays the same until it
+    /// is changed here; computers already paired are not affected either way.
+    pub fn set_password(&self, password: Option<&str>) -> Result<()> {
+        let file = self.shared.state_dir.join(PASSWORD_FILE);
+        match password {
+            Some(password) => {
+                code::check_password(password).map_err(|why| anyhow!("{why}"))?;
+                write_private(&file, password.as_bytes())?;
+            }
+            None => match std::fs::remove_file(&file) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error).with_context(|| format!("cannot remove {}", file.display()));
+                }
+                _ => {}
+            },
+        }
+        *self.shared.password.lock().unwrap_or_else(|e| e.into_inner()) = password.map(str::to_owned);
+        Ok(())
+    }
+
+    /// The password controllers may pair with, if one is set.
+    pub fn password(&self) -> Option<String> {
+        self.shared.password.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// How much longer pairing with a code is refused after wrong codes.
     pub fn pairing_locked(&self) -> Option<Duration> {
         self.shared.pairing_locked()
@@ -365,7 +394,7 @@ fn serve(tcp: TcpStream, tls: Arc<ServerConfig>, shared: &Shared, id: u64, peer:
             let hello = Response::Hello { version: PROTOCOL_VERSION, width, height, backend: Desktop::NAME.into() };
             write_json(&mut stream, &hello)?;
         }
-        Request::Pair { version, message } => return pair(&mut stream, shared, version, &message, peer),
+        Request::Pair { version, message, with } => return pair(&mut stream, shared, version, &message, with, peer),
         _ => {
             // Slow down guessing; the token itself is 256 random bits.
             std::thread::sleep(Duration::from_secs(1));
@@ -391,6 +420,7 @@ fn pair(
     shared: &Shared,
     version: u32,
     message: &str,
+    with: Secret,
     peer: &str,
 ) -> Result<()> {
     if version != PROTOCOL_VERSION {
@@ -404,8 +434,8 @@ fn pair(
         bail!("refused to pair while paused");
     }
     if let Some(left) = shared.pairing_locked() {
-        let message =
-            format!("too many wrong codes: the agent accepts no code for another {} min", left.as_secs().div_ceil(60));
+        let minutes = left.as_secs().div_ceil(60);
+        let message = format!("too many wrong tries: the agent accepts no code or password for another {minutes} min");
         write_json(stream, &Response::Error { message })?;
         bail!("refused to pair: locked after wrong codes");
     }
@@ -413,7 +443,18 @@ fn pair(
     let _gate = shared.pair_gate.lock().unwrap_or_else(|e| e.into_inner());
     std::thread::sleep(PAIR_DELAY);
 
-    let (exchange, mine) = Exchange::start(&shared.code(), Side::Agent);
+    let secret = match with {
+        Secret::Code => shared.code(),
+        Secret::Password => match shared.password.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            Some(password) => password,
+            None => {
+                let message = "this agent has no password set: use the code it shows".into();
+                write_json(stream, &Response::Error { message })?;
+                bail!("refused to pair: no password is set");
+            }
+        },
+    };
+    let (exchange, mine) = Exchange::start_with(with, &secret, Side::Agent);
     write_json(stream, &Response::Pair { message: hex::encode(mine) })?;
     let key = hex::decode(message).ok().and_then(|theirs| exchange.finish(&theirs).ok());
     // The gate is held meanwhile, so a silent controller must not hold it long.
@@ -437,8 +478,15 @@ fn pair(
         write_json(stream, &Response::Error { message: "wrong code".into() })?;
         bail!("refused: wrong pairing code");
     };
-    // A code is good for one pairing.
-    shared.replace_code(false)?;
+    match with {
+        // A code is good for one pairing.
+        Secret::Code => shared.replace_code(false)?,
+        // A password stays; the count of wrong tries starts again.
+        Secret::Password => {
+            let mut state = shared.code.lock().unwrap_or_else(|e| e.into_inner());
+            (state.wrong, state.locks, state.locked_until) = (0, 0, None);
+        }
+    }
     let proof = hex::encode(code::proof(&key, Side::Agent, &shared.fingerprint));
     write_json(stream, &Response::Paired { proof, token: shared.token() })?;
     (shared.notify)(Event::Paired { peer: peer.to_owned() });
@@ -750,6 +798,16 @@ fn load_identity(dir: &Path, reset: bool) -> Result<Identity> {
     }
     let read = |path: &Path| std::fs::read(path).with_context(|| format!("cannot read {}", path.display()));
     Ok(Identity { cert: read(&cert)?, key: read(&key)?, token: String::from_utf8(read(&token)?)?.trim().to_owned() })
+}
+
+/// Where the password is kept, in the state directory.
+const PASSWORD_FILE: &str = "password";
+
+/// The password that was set, if the one on file is fit to be one.
+fn load_password(dir: &Path) -> Option<String> {
+    let password = std::fs::read_to_string(dir.join(PASSWORD_FILE)).ok()?;
+    let password = password.trim_end_matches(['\r', '\n']).to_owned();
+    code::check_password(&password).is_ok().then_some(password)
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
