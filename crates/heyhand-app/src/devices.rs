@@ -217,9 +217,16 @@ impl Devices {
 
     /// Connects a device and keeps it connected. `repaint` is called whenever its view changes.
     pub fn connect(&mut self, id: u64, repaint: impl Fn() + Send + Sync + 'static) {
+        // A pause is the user's word and outlives the connection it was said on:
+        // connecting again must not hand control back.
+        let paused = self.find(id).and_then(|d| d.session.as_ref()).is_some_and(|s| s.paused());
         self.disconnect_quietly(id);
         if let Some(device) = self.find_mut(id) {
-            device.session = Some(Session::start(device.pairing.clone(), device.view.clone(), repaint));
+            let session = Session::start(device.pairing.clone(), device.view.clone(), repaint);
+            if paused {
+                session.set_paused(true);
+            }
+            device.session = Some(session);
             device.wanted = true;
             self.save();
         }
@@ -428,6 +435,10 @@ mod tests {
         assert!(!list.pick(Some("127.0.0.2")).unwrap().paused());
         list.set_paused(a, false);
         assert!(!first.paused());
+        // Connecting again does not take a pause away.
+        list.set_paused(a, true);
+        list.connect(a, || {});
+        assert!(list.pick(Some("127.0.0.1")).unwrap().paused());
         assert_eq!(list.wanted(), [a, b]);
         list.stop_all();
     }
