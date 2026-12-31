@@ -18,6 +18,7 @@ use heyhand_ui::{
 };
 use overlay::Overlay;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -193,6 +194,27 @@ fn start(activity: &Arc<Mutex<Activity>>) -> Result<Arc<Server>, String> {
     Ok(server)
 }
 
+/// How long the window gets to appear before the desktop is asked to share the screen.
+const SHOWN: Duration = Duration::from_millis(600);
+
+/// A server that is still starting, on a thread of its own.
+type Opening = std::sync::mpsc::Receiver<Result<Arc<Server>, String>>;
+
+/// Starts the server. Where the desktop first asks the person at this
+/// computer, the answer is waited for away from the window, which would
+/// otherwise stand still: the second value then delivers the server.
+fn begin(activity: &Arc<Mutex<Activity>>) -> (Result<Arc<Server>, String>, Option<Opening>) {
+    if !heyhand_host::asks_before_starting() {
+        return (start(activity), None);
+    }
+    let (ready, opening) = std::sync::mpsc::channel();
+    let activity = activity.clone();
+    std::thread::spawn(move || {
+        let _ = ready.send(start(&activity));
+    });
+    (Err(String::new()), Some(opening))
+}
+
 /// Puts the agent's window in front again after it was minimized.
 ///
 /// Never to be called while holding the lock on [`Activity`]: restoring the
@@ -247,7 +269,10 @@ fn main() {
     let activity = Arc::new(Mutex::new(Activity::default()));
     let overlay = Overlay::start();
     lock(&activity).overlay = overlay.clone();
-    let server = start(&activity);
+    // Where the desktop first asks, the server starts once the window is up:
+    // the question then opens in front of the window, not behind it.
+    let asks = heyhand_host::asks_before_starting();
+    let (server, opening) = if asks { (Err(String::new()), None) } else { begin(&activity) };
     if server.is_ok() {
         lock(&activity).note("Agent started".into(), false);
     }
@@ -272,6 +297,9 @@ fn main() {
                 name: heyhand_host::computer_name(),
                 updater,
                 server,
+                opening,
+                unasked: asks,
+                sharing: Arc::default(),
                 activity,
                 overlay,
                 started: Instant::now(),
@@ -323,6 +351,12 @@ struct App {
     updater: Option<heyhand_update::Updater>,
     /// The running server, or why it could not start.
     server: Result<Arc<Server>, String>,
+    /// The server on its way, while the desktop asks whether to allow it.
+    opening: Option<Opening>,
+    /// The desktop has yet to be asked, which waits for this window to show.
+    unasked: bool,
+    /// Whether the desktop is being asked for the screen again.
+    sharing: Arc<AtomicBool>,
     activity: Arc<Mutex<Activity>>,
     overlay: Overlay,
     started: Instant,
@@ -385,7 +419,18 @@ fn permissions(ui: &mut egui::Ui, brand: &Brand, missing: &[Permission]) {
 impl App {
     fn status(&self, ui: &mut egui::Ui, controlled: bool, missing: &[Permission]) {
         let (color, title, detail) = match &self.server {
+            Err(_) if self.opening.is_some() || self.unasked => (
+                AMBER,
+                "Waiting for you to allow it",
+                "Your desktop is asking whether to share the screen. Choose the screen, allow remote \
+                 interaction and press Share.",
+            ),
             Err(_) => (RED, "Agent unavailable", "Nobody can connect to this computer."),
+            Ok(server) if server.stopped().is_some() => (
+                AMBER,
+                "Screen sharing stopped",
+                "Sharing was stopped on this computer, so nobody can see or control it until you share again.",
+            ),
             Ok(server) if server.paused() => {
                 (AMBER, "Control paused", "No one can control this computer or pair with it until you resume.")
             }
@@ -433,11 +478,35 @@ impl App {
         }
     }
 
+    /// Offers to share the screen again after the desktop's own switch stopped it.
+    fn share_again(&mut self, ui: &mut egui::Ui, server: &Arc<Server>) {
+        let asking = self.sharing.load(Ordering::Relaxed);
+        if ui
+            .add_enabled(!asking, primary(if asking { "Waiting for you to allow it" } else { "Share again" }))
+            .clicked()
+        {
+            self.sharing.store(true, Ordering::Relaxed);
+            let (server, sharing, activity, ctx) =
+                (server.clone(), self.sharing.clone(), self.activity.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let note = match server.share_again() {
+                    Ok(()) => "Screen shared again".to_owned(),
+                    Err(error) => format!("Could not share the screen: {error:#}"),
+                };
+                lock(&activity).note(note, false);
+                sharing.store(false, Ordering::Relaxed);
+                ctx.request_repaint();
+            });
+        }
+        // The desktop's switch is noticed a moment after it is used.
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
+
     fn failure(&mut self, ui: &mut egui::Ui, error: String) {
         ui.add(egui::Label::new(egui::RichText::new(error).color(RED)).wrap());
         ui.add_space(4.0);
         if ui.add(primary("Try again")).clicked() {
-            self.server = start(&self.activity);
+            (self.server, self.opening) = begin(&self.activity);
         }
     }
     fn copy(&mut self, ui: &mut egui::Ui, label: &'static str, value: &str) {
@@ -715,6 +784,31 @@ impl App {
             (activity.computers(), activity.since, activity.gesture)
         };
         let controlled = !computers.is_empty();
+        if self.unasked {
+            if self.started.elapsed() >= SHOWN {
+                self.unasked = false;
+                (self.server, self.opening) = begin(&self.activity);
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some(opening) = &self.opening {
+            match opening.try_recv() {
+                Ok(server) => {
+                    if server.is_ok() {
+                        lock(&self.activity).note("Agent started".into(), false);
+                    }
+                    (self.server, self.opening) = (server, None);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(Duration::from_millis(250)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    (self.server, self.opening) = (Err("the agent stopped while starting".into()), None);
+                }
+            }
+        }
+        if self.server.is_ok() && heyhand_host::asks_before_starting() {
+            // The desktop can stop the sharing at any time: notice it without being touched.
+            ui.ctx().request_repaint_after(Duration::from_secs(2));
+        }
         // Use one permission snapshot for the main view, footer and any open dialog.
         let missing = if self.server.is_ok() { heyhand_host::missing_permissions() } else { Vec::new() };
         let show_pairing = self.server.is_ok() && missing.is_empty();
@@ -769,6 +863,8 @@ impl App {
                 self.status(ui, controlled, &missing);
                 ui.add_space(if compact { 6. } else { 22. });
                 match self.server.clone() {
+                    Err(_) if self.opening.is_some() || self.unasked => {}
+                    Ok(server) if server.stopped().is_some() => self.share_again(ui, &server),
                     Err(error) => self.failure(ui, error),
                     Ok(server) => {
                         if let Some(since) = since {

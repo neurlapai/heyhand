@@ -130,8 +130,10 @@ impl Overlay {
         let able = windows::start(overlay.0.clone());
         #[cfg(target_os = "macos")]
         let able = macos::start(overlay.0.clone());
+        // A Wayland session gives a program no window that stays above the
+        // others and lets clicks through, so there the agent's window stays in view.
         #[cfg(all(unix, not(target_os = "macos")))]
-        let able = x11::start(overlay.0.clone());
+        let able = !heyhand_host::asks_before_starting() && x11::start(overlay.0.clone());
         overlay.0.able.store(able, Ordering::Relaxed);
         overlay.0.left_out.store(cfg!(any(windows, target_os = "macos")), Ordering::Relaxed);
         overlay

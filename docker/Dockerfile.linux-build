@@ -1,0 +1,7 @@
+# Builds the Linux programs. The agent reads the screen of a Wayland session
+# through PipeWire, whose headers the build needs.
+FROM rust:slim-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libpipewire-0.3-dev libclang-dev clang pkg-config \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup component add clippy rustfmt

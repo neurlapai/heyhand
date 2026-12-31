@@ -38,6 +38,14 @@ struct KeyPos {
     shift: bool,
 }
 
+/// The keys of a combination, resolved on the current mapping.
+pub struct Held {
+    keycodes: Vec<u8>,
+    /// A spare key pointed at a keysym the layout lacks, to give back.
+    borrowed: Option<u8>,
+    map: Keymap,
+}
+
 struct Keymap {
     first: u8,
     per: usize,
@@ -74,6 +82,23 @@ impl Keymap {
             .find(|(_, row)| row.iter().all(|s| *s == 0))
             .map(|(i, _)| self.first + i as u8)
     }
+}
+
+/// Every keysym of the keyboard layout the X server has now, or `None` if no X server answers.
+pub fn layout() -> Option<std::collections::HashSet<u32>> {
+    let (conn, _) = x11rb::connect(None).ok()?;
+    let setup = conn.setup();
+    let count = setup.max_keycode - setup.min_keycode + 1;
+    let reply = conn.get_keyboard_mapping(setup.min_keycode, count).ok()?.reply().ok()?;
+    let mut keysyms: std::collections::HashSet<u32> = reply.keysyms.into_iter().filter(|keysym| *keysym != 0).collect();
+    // A key that lists only a lowercase letter also gives its capital.
+    let capitals: Vec<u32> = keysyms
+        .iter()
+        .filter_map(|keysym| char::from_u32(*keysym).filter(|c| c.is_ascii_lowercase()))
+        .map(|c| c.to_ascii_uppercase() as u32)
+        .collect();
+    keysyms.extend(capitals);
+    Some(keysyms)
 }
 
 impl X11 {
@@ -263,30 +288,33 @@ impl X11 {
         })
     }
 
-    /// Holds the keys of `modifiers` while `action` runs.
-    pub fn with_modifiers(
-        &mut self,
-        modifiers: Option<&str>,
-        action: impl FnOnce(&mut Self) -> Result<()>,
-    ) -> Result<()> {
-        match modifiers.filter(|m| !m.is_empty()) {
-            None => action(self),
-            Some(combo) => self.with_combo(combo, |x, keycodes| {
-                for kc in keycodes {
-                    x.raw_key(*kc, true)?;
-                }
-                let result = action(x);
-                for kc in keycodes.iter().rev() {
-                    x.raw_key(*kc, false)?;
-                }
-                result
-            }),
+    /// Presses the keys of `modifiers`, to be let go with [`Self::release_modifiers`].
+    pub fn hold_modifiers(&mut self, modifiers: &str) -> Result<Held> {
+        let held = self.resolve(modifiers)?;
+        if let Err(error) = held.keycodes.iter().try_for_each(|kc| self.raw_key(*kc, true)) {
+            let _ = self.release_modifiers(held);
+            return Err(error);
         }
+        Ok(held)
+    }
+
+    pub fn release_modifiers(&mut self, held: Held) -> Result<()> {
+        let released = held.keycodes.iter().rev().try_for_each(|kc| self.raw_key(*kc, false));
+        self.restore(held)?;
+        released
+    }
+
+    /// Runs `action` with the keycodes of a combination.
+    fn with_combo(&mut self, combo: &str, action: impl FnOnce(&mut Self, &[u8]) -> Result<()>) -> Result<()> {
+        let held = self.resolve(combo)?;
+        let result = action(self, &held.keycodes);
+        self.restore(held)?;
+        result
     }
 
     /// Resolves a combination to keycodes, borrowing a spare key for a keysym
-    /// the layout lacks, and gives the spare key back afterwards.
-    fn with_combo(&mut self, combo: &str, action: impl FnOnce(&mut Self, &[u8]) -> Result<()>) -> Result<()> {
+    /// the layout lacks. [`Self::restore`] gives the spare key back.
+    fn resolve(&mut self, combo: &str) -> Result<Held> {
         let keysyms = keys::parse_combo(combo)?;
         let mut map = self.keymap()?;
         let mut borrowed = None;
@@ -307,16 +335,24 @@ impl X11 {
                     borrowed = Some(spare);
                     keycodes.push(spare);
                 }
-                None => bail!("{combo:?} has more than one key that is not on the keyboard layout"),
+                None => {
+                    if let Some(spare) = borrowed {
+                        let _ = self.remap(&mut map, spare, 0);
+                    }
+                    bail!("{combo:?} has more than one key that is not on the keyboard layout")
+                }
             }
         }
         keycodes.dedup();
-        let result = action(self, &keycodes);
-        if let Some(spare) = borrowed {
+        Ok(Held { keycodes, borrowed, map })
+    }
+
+    fn restore(&mut self, mut held: Held) -> Result<()> {
+        if let Some(spare) = held.borrowed {
             sleep(REMAP_GAP);
-            self.remap(&mut map, spare, 0)?;
+            self.remap(&mut held.map, spare, 0)?;
         }
-        result
+        Ok(())
     }
 
     fn keymap(&self) -> Result<Keymap> {
