@@ -5,6 +5,7 @@
 // No console window on Windows: everything is said in the app's own window.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod connect_ai;
 mod devices;
 mod http;
 mod session;
@@ -15,8 +16,8 @@ use devices::{Devices, Row};
 use eframe::egui;
 use heyhand_core::pairing::{parse_address, Pairing};
 use heyhand_ui::{
-    caption, card, chip, primary, text, Brand, Product, Weight, AMBER, FAINT, GREEN, ICE, INK, LINE, MUTED, RAISED,
-    RED, TEAL, WELL,
+    caption, dialog, dialog_actions, popup, text, Brand, Icon, Product, RowStyle, Weight, AMBER, CYAN, FAINT, GREEN,
+    ICE, MUTED, RED, SELECTED, TEXT,
 };
 use session::{lock, Status};
 use std::path::{Path, PathBuf};
@@ -26,8 +27,7 @@ use std::time::{Duration, Instant};
 
 /// Drawn under the ripple, so it shows on a screen of any colour.
 const OUTLINE: egui::Color32 = egui::Color32::from_rgba_premultiplied(3, 12, 17, 200);
-const COPIED_NOTE: Duration = Duration::from_secs(2);
-const SIDE_WIDTH: f32 = 340.0;
+const SIDE_WIDTH: f32 = 296.0;
 const CLICK_FADE: Duration = Duration::from_millis(700);
 /// How large the remote pointer is drawn, in points.
 const POINTER_SIDE: f32 = 34.0;
@@ -102,14 +102,10 @@ fn run() -> Result<()> {
     let token = mcp_token(&config_dir.join("mcp-token"))?;
     let mcp_url = http::start(args.mcp_port, &token, devices.clone())?;
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Heyhand")
+    let viewport = heyhand_ui::viewport(Product::App, "Heyhand")
         .with_app_id("heyhand")
         .with_inner_size([1320.0, 820.0])
         .with_min_inner_size([820.0, 520.0]);
-    if let Some(icon) = heyhand_ui::icon(Product::App) {
-        viewport = viewport.with_icon(icon);
-    }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
         "heyhand",
@@ -120,7 +116,9 @@ fn run() -> Result<()> {
             let (busy, repaint) = (move || lock(&used).ai_at_work(), move || ctx.request_repaint());
             let updater = heyhand_update::Updater::start(heyhand_update::Product::App, &config_dir, busy, repaint);
             Ok(Box::new(App {
-                brand: Brand::install(&cc.egui_ctx),
+                brand: Brand::install(&cc.egui_ctx, Product::App),
+                sidebar: true,
+                fit: true,
                 updater,
                 devices,
                 to_connect,
@@ -131,8 +129,9 @@ fn run() -> Result<()> {
                 pairing: None,
                 mcp_url,
                 renaming: None,
+                forgetting: None,
                 error: None,
-                copied: None,
+                connect_ai: Default::default(),
                 texture: None,
                 shown: None,
                 ring: None,
@@ -143,11 +142,13 @@ fn run() -> Result<()> {
     .map_err(|e| anyhow::anyhow!("cannot open the window: {e}"))
 }
 
-/// How tall the list of computers gets before it scrolls: two of them and the edge of a third.
-const DEVICES_HEIGHT: f32 = 196.0;
+/// How tall the list of computers gets before it scrolls: three rows plus a hint of the next.
+const DEVICES_HEIGHT: f32 = 204.0;
 
 struct App {
     brand: Brand,
+    sidebar: bool,
+    fit: bool,
     /// Looks for newer versions of the app.
     updater: heyhand_update::Updater,
     /// The remote computers, shared with the MCP server.
@@ -156,7 +157,7 @@ struct App {
     to_connect: Vec<u64>,
     /// The device whose screen the mirror shows.
     selected: Option<u64>,
-    /// Whether the fields for adding a computer are open. With no computer yet they always are.
+    /// Whether the pairing dialog is open.
     adding: bool,
     /// The address of a computer to add, in its text field.
     address: String,
@@ -167,10 +168,10 @@ struct App {
     mcp_url: String,
     /// The device being renamed, and the name as typed so far.
     renaming: Option<(u64, String)>,
+    forgetting: Option<(u64, String)>,
     /// Why the last Connect did not start.
     error: Option<String>,
-    /// Which of the copy buttons was last pressed, and when.
-    copied: Option<(&'static str, Instant)>,
+    connect_ai: connect_ai::ConnectAi,
     texture: Option<egui::TextureHandle>,
     /// The device and the frame the texture shows.
     shown: Option<(u64, u64)>,
@@ -260,272 +261,411 @@ impl App {
         }
     }
 
-    /// The state of one device, in a colour and a few words.
-    fn state(row: &Row) -> (egui::Color32, String) {
+    fn state(row: &Row) -> (egui::Color32, &'static str) {
         match (&row.status, row.on) {
-            (_, false) => (FAINT, format!("{} · not connected", row.address)),
-            (Status::Connected { width, height, .. }, _) => (GREEN, format!("{} · {width} × {height}", row.address)),
-            (Status::Retrying(error), _) => (RED, format!("{error} · retrying…")),
-            (Status::Disconnected | Status::Connecting, _) => (AMBER, format!("{} · connecting…", row.address)),
+            (_, false) => (FAINT, "Disconnected"),
+            (Status::RemotePaused, _) => (AMBER, "Paused remotely"),
+            (Status::Retrying(_), _) => (RED, "Retrying…"),
+            _ if row.paused => (AMBER, "Agent paused"),
+            (Status::Connected { .. }, _) => (GREEN, "Connected"),
+            _ => (AMBER, "Connecting…"),
         }
     }
 
-    /// One device in the list: its name and state, and what can be done with it.
+    fn device_menu(&mut self, ui: &mut egui::Ui, row: &Row) {
+        let button = self.brand.tool(ui, Icon::More, "Computer options");
+        popup(&button, egui::RectAlign::BOTTOM_END, 234., |ui| {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(9, 6)).show(ui, |ui| {
+                ui.add(egui::Label::new(text(&row.label, Weight::Bold, 15.)).truncate());
+                ui.add(egui::Label::new(text(&row.address, Weight::Medium, 12.).color(FAINT)).truncate());
+            });
+            let (icon, label) = if row.on { (Icon::Unplug, "Disconnect") } else { (Icon::Link, "Connect") };
+            if self.brand.menu_row(ui, icon, label, RowStyle::Action).clicked() {
+                if row.on {
+                    lock(&self.devices).disconnect(row.id);
+                } else {
+                    self.connect(row.id, ui.ctx());
+                }
+                ui.close();
+            }
+            if self.brand.menu_row(ui, Icon::Edit, "Rename", RowStyle::Action).clicked() {
+                self.renaming = Some((row.id, row.given.clone()));
+                self.sidebar = true;
+                ui.close();
+            }
+            if self.brand.menu_row(ui, Icon::Trash, "Forget computer", RowStyle::Danger).clicked() {
+                self.forgetting = Some((row.id, row.label.clone()));
+                ui.close();
+            }
+        });
+    }
+
+    fn forget_dialog(&mut self, ctx: &egui::Context) {
+        let Some((id, name)) = &self.forgetting else { return };
+        let closed = dialog(ctx, "forget-computer", 320., |ui| {
+            self.brand.dialog_title(ui, "Forget computer?");
+            ui.add(egui::Label::new(text(name, Weight::SemiBold, 15.)).truncate());
+            ui.label("This ends the session and removes the saved connection. You’ll need to pair again to reconnect.");
+            if dialog_actions(ui, "Forget", true) {
+                lock(&self.devices).remove(*id);
+                ui.close();
+            }
+        });
+        if closed {
+            self.forgetting = None;
+        }
+    }
+
     fn device(&mut self, ui: &mut egui::Ui, row: &Row) {
         let selected = self.selected == Some(row.id);
         let (color, words) = Self::state(row);
-        let frame = egui::Frame::new()
-            .fill(if selected { RAISED } else { WELL })
-            .stroke(egui::Stroke::new(1.0, if selected { TEAL } else { LINE }))
-            .corner_radius(egui::CornerRadius::same(8))
-            .inner_margin(egui::Margin::symmetric(10, 7));
-        // A click on its name or its state shows its screen.
-        let mut chosen = false;
-        let mut pick = |ui: &mut egui::Ui, label: egui::Label| {
-            let shown = ui.add(label.truncate().selectable(false).sense(egui::Sense::click()));
-            chosen |= shown.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
-        };
-        frame.show(ui, |ui| {
+        let fill = if selected { SELECTED } else { egui::Color32::TRANSPARENT };
+        egui::Frame::new().fill(fill).corner_radius(12).inner_margin(egui::Margin::symmetric(9, 7)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
-            ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.menu_button("···", |ui| {
-                        if ui.button("Rename").clicked() {
-                            self.renaming = Some((row.id, row.given.clone()));
-                            ui.close();
+                ui.spacing_mut().item_spacing.x = 10.;
+                if ui
+                    .add(
+                        self.brand
+                            .glyph(Icon::Monitor, 20., if selected { TEXT } else { MUTED })
+                            .sense(egui::Sense::click()),
+                    )
+                    .clicked()
+                {
+                    self.select(row.id);
+                }
+                let width = ui.available_width() - 44.;
+                if let Some((id, name)) = self.renaming.as_mut().filter(|(id, _)| *id == row.id) {
+                    let field =
+                        ui.add(egui::TextEdit::singleline(name).desired_width(width - 12.).hint_text("Computer name"));
+                    if field.lost_focus() {
+                        if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            lock(&self.devices).rename(*id, name);
                         }
-                        if ui.button("Forget this computer").clicked() {
-                            lock(&self.devices).remove(row.id);
-                            ui.close();
-                        }
-                    });
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        heyhand_ui::dot(ui, color, 4.0);
-                        match &mut self.renaming {
-                            Some((id, name)) if *id == row.id => {
-                                let field = egui::TextEdit::singleline(name)
-                                    .hint_text(egui::RichText::new("A name of your own").color(FAINT))
-                                    .desired_width(f32::INFINITY);
-                                let field = ui.add(field);
-                                if !field.has_focus() && !field.lost_focus() {
-                                    field.request_focus();
-                                }
-                                if field.lost_focus() {
-                                    // Enter or a click elsewhere keeps the name; Escape drops it.
-                                    if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                        lock(&self.devices).rename(row.id, name);
-                                    }
-                                    self.renaming = None;
-                                }
-                            }
-                            _ => {
-                                pick(ui, egui::Label::new(text(&row.label, Weight::Bold, 14.0)));
-                            }
-                        }
-                    });
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if row.on {
-                        if ui.small_button("Disconnect").clicked() {
-                            lock(&self.devices).disconnect(row.id);
-                        }
-                    } else if ui.add(egui::Button::new(egui::RichText::new("Connect").color(ICE)).small()).clicked() {
-                        self.connect(row.id, ui.ctx());
+                        self.renaming = None;
+                    } else if !field.has_focus() {
+                        field.request_focus();
                     }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        pick(ui, egui::Label::new(egui::RichText::new(words).size(12.0).color(MUTED)));
+                } else {
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 42.), egui::Sense::click());
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{} · {words}", row.label))
                     });
-                });
+                    let mut label = ui.new_child(
+                        egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    label.spacing_mut().item_spacing.y = 3.;
+                    label.spacing_mut().interact_size.y = 16.;
+                    label.add(
+                        egui::Label::new(text(&row.label, Weight::Bold, 15.).color(if response.hovered() {
+                            ICE
+                        } else {
+                            TEXT
+                        }))
+                        .truncate()
+                        .selectable(false),
+                    );
+                    label.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.;
+                        heyhand_ui::dot(ui, color, 3.);
+                        ui.add(egui::Label::new(text(words, Weight::Medium, 12.).color(MUTED)).selectable(false));
+                    });
+                    if response.on_hover_text(&row.address).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.select(row.id);
+                    }
+                }
+                self.device_menu(ui, row);
             });
         });
-        if chosen {
-            self.select(row.id);
-        }
     }
 
     fn remote(&mut self, ui: &mut egui::Ui) {
-        card(ui, |ui| {
-            ui.label(text("Remote computers", Weight::Bold, 16.0));
-            let rows = lock(&self.devices).rows();
-            // A long list scrolls by itself, so what is under it stays in reach.
-            egui::ScrollArea::vertical().id_salt("devices").max_height(DEVICES_HEIGHT).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                for row in &rows {
-                    self.device(ui, row);
+        let rows = lock(&self.devices).rows();
+        ui.horizontal(|ui| {
+            caption(ui, "Computers");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !rows.is_empty() && self.brand.tool(ui, Icon::Plus, "Add a computer").clicked() {
+                    self.adding = true;
                 }
             });
-            let busy = self.pairing.is_some();
-            if !rows.is_empty() {
-                if !self.adding {
-                    if ui.add_sized([ui.available_width(), 34.0], egui::Button::new("Add a computer")).clicked() {
-                        self.adding = true;
-                    }
-                    return;
-                }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    caption(ui, "ADD A COMPUTER");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !busy && ui.small_button("Close").clicked() {
-                            (self.adding, self.error) = (false, None);
-                        }
-                    });
-                });
-            }
-            fn field<'a>(value: &'a mut String, hint: &str) -> egui::TextEdit<'a> {
-                egui::TextEdit::singleline(value)
-                    .hint_text(egui::RichText::new(hint).color(FAINT))
-                    .margin(egui::Margin::symmetric(10, 8))
-                    .desired_width(f32::INFINITY)
-            }
-            let address = ui.add_enabled(!busy, field(&mut self.address, "Address, shown in the agent's window"));
-            // A code is used up at once and may be read; a password is covered.
-            let covered = self.code.chars().any(|c| !c.is_ascii_digit() && !c.is_whitespace() && c != '-');
-            let hint = "The agent's 8-digit code, or its password";
-            let code = ui.add_enabled(!busy, field(&mut self.code, hint).password(covered));
-            let entered = (address.lost_focus() || code.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.add_space(4.0);
-            let wide = [ui.available_width(), 38.0];
-            if busy {
-                if ui.add_sized(wide, egui::Button::new("Cancel")).clicked() {
-                    self.pairing = None;
-                }
-            } else if ui.add_sized(wide, primary("Connect")).clicked() || entered {
-                self.add(ui.ctx());
-            }
-            if let Some(error) = &self.error {
-                ui.add_space(2.0);
-                chip(ui, RED, error);
-            } else if busy {
-                ui.add_space(2.0);
-                chip(ui, AMBER, "Pairing…");
-            }
         });
+        if rows.is_empty() {
+            if ui.add_sized([ui.available_width(), 40.], self.brand.action(Icon::Plus, "Add a computer")).clicked() {
+                self.adding = true;
+            }
+        } else {
+            egui::ScrollArea::vertical().id_salt("devices").max_height(DEVICES_HEIGHT).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.;
+                for row in &rows {
+                    ui.push_id(row.id, |ui| self.device(ui, row));
+                }
+            });
+        }
     }
 
-    fn mcp(&mut self, ui: &mut egui::Ui) {
-        card(ui, |ui| {
-            ui.label(text("Connect your AI", Weight::Bold, 16.0));
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new("Give your AI this MCP address. It stays the same every time.")
-                        .size(13.0)
-                        .color(MUTED),
-                )
-                .wrap(),
-            );
-            egui::Frame::new()
-                .fill(WELL)
-                .stroke(egui::Stroke::new(1.0, LINE))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(&self.mcp_url).monospace().size(12.0).color(ICE))
-                            .truncate(),
-                    )
-                    .on_hover_text(&self.mcp_url);
-                });
-            let command = format!("claude mcp add --transport http heyhand {}", self.mcp_url);
-            let fresh = self.copied.filter(|(_, at)| at.elapsed() < COPIED_NOTE);
-            for (name, value) in [("Copy address", &self.mcp_url), ("Copy command for Claude Code", &command)] {
-                let done = fresh.is_some_and(|(copied, _)| copied == name);
-                let button = egui::Button::new(if done { "Copied" } else { name });
-                if ui.add_sized([ui.available_width(), 36.0], button).clicked() {
-                    ui.ctx().copy_text(value.clone());
-                    self.copied = Some((name, Instant::now()));
-                }
+    fn add_dialog(&mut self, ctx: &egui::Context) {
+        if !self.adding {
+            return;
+        }
+        let closed = dialog(ctx, "add-computer", 350., |ui| {
+            self.brand.dialog_title(ui, "Add a computer");
+            ui.label(egui::RichText::new("Enter the details from Heyhand Agent on your other computer.").color(MUTED));
+            let busy = self.pairing.is_some();
+            fn field<'a>(value: &'a mut String, hint: &str) -> egui::TextEdit<'a> {
+                egui::TextEdit::singleline(value)
+                    .hint_text(hint)
+                    .margin(egui::Margin::symmetric(12, 10))
+                    .desired_width(f32::INFINITY)
             }
-            if let Some((_, at)) = fresh {
-                ui.ctx().request_repaint_after(COPIED_NOTE.saturating_sub(at.elapsed()));
+            caption(ui, "Address");
+            let secret = self.address.trim().starts_with("heyhand://");
+            let address =
+                ui.add_enabled(!busy, field(&mut self.address, "IP address or pairing link").password(secret));
+            caption(ui, "Code or password");
+            let covered = self.code.chars().any(|c| !c.is_ascii_digit() && !c.is_whitespace() && c != '-');
+            let code =
+                ui.add_enabled(!busy && !secret, field(&mut self.code, "One-time code or password").password(covered));
+            let entered = (address.lost_focus() || code.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if let Some(error) = &self.error {
+                ui.colored_label(RED, error);
+            }
+            if busy {
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        ui.close();
+                    }
+                    ui.spinner();
+                    ui.label("Pairing…");
+                });
+            } else if dialog_actions(ui, "Connect", false) || entered {
+                self.add(ui.ctx());
             }
         });
+        if closed {
+            self.pairing = None;
+            self.adding = false;
+            self.error = None;
+            self.code.clear();
+            self.address.clear();
+        }
     }
 
     fn activity(&self, ui: &mut egui::Ui, bottom: f32) {
-        card(ui, |ui| {
-            caption(ui, "WHAT THE AI IS DOING");
-            // Every device's lines in the order they happened, each with its
-            // device's name once there is more than one device.
-            let rows = lock(&self.devices).rows();
-            let mut lines: Vec<(Instant, String, bool)> = Vec::new();
-            for row in &rows {
-                let Some(view) = lock(&self.devices).view(row.id) else { continue };
-                for line in &lock(&view).log {
-                    let words =
-                        if rows.len() > 1 { format!("{}: {}", row.label, line.text) } else { line.text.clone() };
-                    lines.push((line.at, words, line.failed));
-                }
-            }
-            lines.sort_by_key(|(at, ..)| *at);
-            if lines.is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new("Nothing yet. Ask your AI to use the remote computer.")
-                            .size(13.0)
-                            .color(FAINT),
-                    )
-                    .wrap(),
-                );
-            }
-            let height = heyhand_ui::log_height(ui, bottom);
-            egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).max_height(height).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                for (at, words, failed) in &lines {
-                    let seconds = at.saturating_duration_since(self.started).as_secs();
-                    let stamp = format!("{:02}:{:02}", seconds / 60, seconds % 60);
-                    heyhand_ui::log_line(ui, &stamp, words, *failed);
-                }
+        ui.horizontal(|ui| {
+            caption(ui, "Agent activity");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(self.brand.glyph(Icon::History, 17., FAINT));
             });
+        });
+        let rows = lock(&self.devices).rows();
+        let mut lines = Vec::new();
+        for row in &rows {
+            let Some(view) = lock(&self.devices).view(row.id) else { continue };
+            for line in &lock(&view).log {
+                let words = if rows.len() > 1 { format!("{}: {}", row.label, line.text) } else { line.text.clone() };
+                lines.push((line.at, words, line.failed));
+            }
+        }
+        lines.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
+        if lines.is_empty() {
+            ui.label(egui::RichText::new("Agent actions will appear here.").size(13.).color(FAINT));
+            return;
+        }
+        let height = heyhand_ui::log_height(ui, bottom);
+        egui::ScrollArea::vertical().id_salt("log").max_height(height).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 14.;
+            for (at, words, failed) in &lines {
+                let seconds = at.saturating_duration_since(self.started).as_secs();
+                let stamp = format!("{:02}:{:02}", seconds / 60, seconds % 60);
+                heyhand_ui::log_line(ui, &self.brand, &stamp, words, *failed);
+            }
         });
     }
 
     fn side(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("side-foot")
-            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 2, right: 2, top: 6, bottom: 0 }))
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    heyhand_ui::site(ui);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        heyhand_ui::version(ui, &self.updater)
-                    });
+        egui::Panel::bottom("side-foot").frame(egui::Frame::new()).show_separator_line(false).show(ui, |ui| {
+            let connect = egui::Button::new((
+                self.brand.glyph(Icon::Cable, 20., CYAN),
+                text("Connect your AI", Weight::SemiBold, 14.),
+            ))
+            .gap(10.)
+            .right_text(self.brand.glyph(Icon::Next, 16., MUTED))
+            .frame_when_inactive(false);
+            if ui.add_sized([ui.available_width(), 42.], connect).clicked() {
+                self.connect_ai.open();
+            }
+            ui.horizontal(|ui| {
+                let settings = egui::Button::image_and_text(
+                    self.brand.glyph(Icon::Settings, 16., MUTED),
+                    text("Settings", Weight::Medium, 13.).color(MUTED),
+                )
+                .frame_when_inactive(false);
+                let response = ui.add(settings);
+                popup(&response, egui::RectAlign::TOP_START, 244., |ui| {
+                    self.brand.popup_title(ui, "Settings");
+                    if self.brand.menu_row(ui, Icon::Fit, "Fit to window", RowStyle::Toggle(self.fit)).clicked() {
+                        self.fit = !self.fit;
+                    }
+                    self.brand.website(ui);
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    heyhand_ui::version(ui, &self.brand, &self.updater, None)
                 });
             });
+        });
         egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
             heyhand_ui::column(ui, |ui, bottom| {
-                ui.spacing_mut().item_spacing.y = 12.0;
                 ui.horizontal(|ui| {
                     self.brand.logo(ui, None);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), heyhand_ui::by_neurlap);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.brand.tool(ui, Icon::Sidebar, "Hide sidebar").clicked() {
+                            self.sidebar = false;
+                        }
+                    });
                 });
-                ui.add_space(2.0);
-                heyhand_ui::update_notice(ui, &self.updater, None);
+                ui.add_space(if bottom - ui.max_rect().top() < 510. { 4. } else { 22. });
                 self.remote(ui);
-                self.mcp(ui);
+                ui.add_space(if bottom - ui.max_rect().top() < 510. { 4. } else { 22. });
                 self.activity(ui, bottom);
             });
         });
     }
 
+    fn toolbar(&mut self, ui: &mut egui::Ui, row: Option<&Row>) {
+        ui.horizontal(|ui| {
+            if !self.sidebar && self.brand.tool(ui, Icon::Sidebar, "Show sidebar").clicked() {
+                self.sidebar = true;
+            }
+            let Some(row) = row else { return };
+            let compact = ui.available_width() < 660.;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.device_menu(ui, row);
+                let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                let (icon, hint) =
+                    if full { (Icon::Minimize, "Exit full screen") } else { (Icon::Maximize, "Full screen") };
+                if self.brand.tool(ui, icon, hint).clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+                }
+                if row.on && row.status == Status::RemotePaused {
+                    ui.label(text("Paused remotely", Weight::SemiBold, 13.).color(AMBER));
+                } else if row.on {
+                    let (icon, label) =
+                        if row.paused { (Icon::Play, "Resume agent") } else { (Icon::Pause, "Pause agent") };
+                    if ui
+                        .add_sized([148., 40.], self.brand.action(icon, label))
+                        .on_hover_text(if row.paused {
+                            "Allow AI commands again."
+                        } else {
+                            "Block new AI commands on this computer. A running command can finish."
+                        })
+                        .clicked()
+                    {
+                        lock(&self.devices).set_paused(row.id, !row.paused);
+                    }
+                    let (icon, size) =
+                        if self.fit { (Icon::Fit, "Fit to window") } else { (Icon::ActualSize, "Actual size") };
+                    let response = if compact {
+                        self.brand.tool(ui, icon, "Display size")
+                    } else {
+                        ui.add(
+                            egui::Button::new((
+                                self.brand.glyph(icon, 16., MUTED),
+                                text(size, Weight::Medium, 13.).color(MUTED),
+                                self.brand.glyph(Icon::Down, 14., MUTED),
+                            ))
+                            .frame_when_inactive(false),
+                        )
+                    };
+                    popup(&response, egui::RectAlign::BOTTOM_END, 200., |ui| {
+                        for (fit, icon, label) in
+                            [(true, Icon::Fit, "Fit to window"), (false, Icon::ActualSize, "Actual size")]
+                        {
+                            if self.brand.menu_row(ui, icon, label, RowStyle::Checked(self.fit == fit)).clicked() {
+                                self.fit = fit;
+                                ui.close();
+                            }
+                        }
+                    });
+                } else if ui.add_sized([120., 40.], self.brand.action(Icon::Link, "Connect")).clicked() {
+                    self.connect(row.id, ui.ctx());
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(text(&row.label, Weight::Bold, 20.)).truncate())
+                        .on_hover_text(&row.address);
+                    if !compact && ui.available_width() > 110. {
+                        if let Status::Connected { width, height, .. } = row.status {
+                            ui.label(text(format!("{width} × {height}"), Weight::Medium, 13.).color(FAINT));
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn status(&self, ui: &mut egui::Ui, row: &Row) {
+        let Some(view) = lock(&self.devices).view(row.id) else { return };
+        let gesture = lock(&view).gesture;
+        let (color, words) = Self::state(row);
+        let connected = row.on && matches!(row.status, Status::Connected { .. });
+        let message = match &row.status {
+            Status::RemotePaused if row.on => "Resume control in Heyhand Agent on the remote computer.".into(),
+            Status::Retrying(error) if row.on => format!("{error} · Retrying…"),
+            _ if row.paused => "Agent control paused".into(),
+            _ if connected && gesture.active() => format!("Agent is controlling {}", row.label),
+            _ if connected => format!("Ready for agent control · {}", row.label),
+            _ => words.into(),
+        };
+        ui.horizontal(|ui| {
+            self.brand.indicator(ui, gesture, !connected || row.paused);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if connected {
+                    heyhand_ui::dot(ui, color, 3.);
+                    ui.add(egui::Label::new(text(words, Weight::Medium, 12.).color(MUTED)).selectable(false));
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(text(&message, Weight::Medium, 13.).color(if connected {
+                            TEXT
+                        } else {
+                            color
+                        }))
+                        .truncate(),
+                    )
+                    .on_hover_text(&message);
+                });
+            });
+        });
+    }
+
     /// What the mirror's place shows before there is a screen to show.
-    fn empty(&self, ui: &mut egui::Ui, waiting: Option<&str>) {
+    fn empty(&mut self, ui: &mut egui::Ui, row: Option<&Row>) {
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() - 230.0).max(0.0) / 2.0);
-            self.brand.symbol(ui, 84.0, egui::Color32::from_white_alpha(if waiting.is_some() { 255 } else { 110 }));
+            self.brand.symbol(ui, 68., egui::Color32::WHITE);
             ui.add_space(14.0);
-            if let Some(name) = waiting {
-                ui.label(text(format!("Waiting for the screen of {name}…"), Weight::Bold, 20.0));
+            if let Some(row) = row {
+                if row.on && row.status == Status::RemotePaused {
+                    ui.label(text("Control paused remotely", Weight::Bold, 20.));
+                } else if row.on {
+                    ui.label(text("Waiting for the remote screen…", Weight::Bold, 20.0));
+                    ui.spinner();
+                } else {
+                    ui.label(text("Computer disconnected", Weight::Bold, 20.));
+                    ui.label(text(&row.address, Weight::Medium, 14.).color(MUTED));
+                    if ui.add(self.brand.action(Icon::Link, "Connect")).clicked() {
+                        self.connect(row.id, ui.ctx());
+                    }
+                }
             } else {
-                ui.label(text("No computer connected", Weight::Bold, 20.0));
-                ui.add_space(2.0);
-                let steps = "Open Heyhand Agent on the computer you want your AI to use,\nthen enter the address and code it shows.";
-                ui.label(egui::RichText::new(steps).size(14.0).color(MUTED));
+                ui.label(text("Connect a computer", Weight::Bold, 22.));
+                ui.label(
+                    text("Open Heyhand Agent on the computer you want your AI to use.", Weight::Medium, 14.)
+                        .color(MUTED),
+                );
+                ui.add_space(12.);
+                if ui.add_sized([184., 42.], self.brand.action(Icon::Plus, "Add a computer")).clicked() {
+                    self.adding = true;
+                }
             }
         });
     }
@@ -537,12 +677,35 @@ impl App {
             Some(row) => Some(row),
             None => rows.iter().find(|row| row.on).or(rows.first()),
         };
+        egui::Panel::top("mirror-top")
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 8)))
+            .show_separator_line(false)
+            .show(ui, |ui| self.toolbar(ui, row));
         let Some(row) = row else {
             (self.selected, self.texture, self.shown, self.ring) = (None, None, None, None);
             self.empty(ui, None);
             return;
         };
         self.select(row.id);
+        egui::Panel::bottom("mirror-status")
+            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 7)))
+            .show_separator_line(false)
+            .show(ui, |ui| self.status(ui, row));
+        egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
+            if self.fit {
+                self.screen(ui, row);
+            } else {
+                egui::ScrollArea::both().id_salt(("screen", row.id)).auto_shrink(false).show(ui, |ui| {
+                    if let Some(tex) = &self.texture {
+                        ui.set_min_size(tex.resolution_vec2());
+                    }
+                    self.screen(ui, row);
+                });
+            }
+        });
+    }
+
+    fn screen(&mut self, ui: &mut egui::Ui, row: &Row) {
         let Some(view) = lock(&self.devices).view(row.id) else { return };
         let (pointer, click) = {
             let view = lock(&view);
@@ -564,21 +727,20 @@ impl App {
             (view.frame.as_ref().and_then(|f| f.pointer), view.click)
         };
         let Some(texture) = &self.texture else {
-            self.empty(ui, row.on.then_some(row.label.as_str()));
+            self.empty(ui, Some(row));
             return;
         };
 
         // Fit the remote screen into the space, keeping its shape.
         let space = ui.available_rect_before_wrap();
         let size = texture.resolution_vec2();
-        let scale = (space.width() / size.x).min(space.height() / size.y);
+        let scale = if self.fit { (space.width() / size.x).min(space.height() / size.y) } else { 1.0 };
         let rect = egui::Rect::from_center_size(space.center(), size * scale);
         let painter = ui.painter_at(space);
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-        let corners = egui::CornerRadius::same(8);
+        let corners = egui::CornerRadius::same(14);
         painter
             .add(egui::epaint::RectShape::filled(rect, corners, egui::Color32::WHITE).with_texture(texture.id(), uv));
-        painter.rect_stroke(rect, corners, egui::Stroke::new(1.0, LINE), egui::StrokeKind::Outside);
 
         let at = |(x, y): (f32, f32)| rect.min + egui::vec2(x * rect.width(), y * rect.height());
         // The remote pointer, drawn as the symbol so it is easy to find and follow.
@@ -612,23 +774,45 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         for id in std::mem::take(&mut self.to_connect) {
             let ctx = ui.ctx().clone();
             lock(&self.devices).connect(id, move || ctx.request_repaint());
         }
         self.finish_pairing(ui.ctx());
         lock(&self.devices).learn_names();
-        let side = egui::Frame::new().fill(INK).inner_margin(egui::Margin { left: 18, right: 14, top: 18, bottom: 14 });
-        egui::Panel::left("side")
-            .frame(side)
-            .exact_size(SIDE_WIDTH)
-            .resizable(false)
-            .show_separator_line(false)
-            .show(ui, |ui| self.side(ui));
+        let top_padding = self.brand.background(ui, frame);
+        self.layout(ui, top_padding);
+    }
+}
+
+impl App {
+    fn layout(&mut self, ui: &mut egui::Ui, top_padding: i8) {
+        if self.sidebar {
+            let side = egui::Frame::new().inner_margin(egui::Margin {
+                left: 20,
+                right: 14,
+                top: 22 - top_padding,
+                bottom: 18,
+            });
+            egui::Panel::left("side")
+                .frame(side)
+                .exact_size(SIDE_WIDTH)
+                .resizable(false)
+                .show_separator_line(false)
+                .show(ui, |ui| self.side(ui));
+        }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(WELL).inner_margin(egui::Margin::same(14)))
+            .frame(egui::Frame::new().inner_margin(egui::Margin {
+                left: 14,
+                right: 24,
+                top: 12 - top_padding,
+                bottom: 10,
+            }))
             .show(ui, |ui| self.mirror(ui));
+        self.connect_ai.show(ui.ctx(), &self.brand, &self.mcp_url);
+        self.add_dialog(ui.ctx());
+        self.forget_dialog(ui.ctx());
     }
 }
 

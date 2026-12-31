@@ -8,15 +8,15 @@
 
 use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont, VariableFont};
 
-const INK: [f32; 3] = [9.0, 30.0, 41.0];
-const LINE: [f32; 3] = [31.0, 69.0, 87.0];
-const RAISED: [f32; 3] = [21.0, 56.0, 73.0];
-const LIFTED: [f32; 3] = [28.0, 72.0, 92.0];
-const TEXT: [f32; 3] = [234.0, 246.0, 249.0];
-const MUTED: [f32; 3] = [168.0, 194.0, 205.0];
-const FAINT: [f32; 3] = [111.0, 143.0, 156.0];
-const ICE: [f32; 3] = [165.0, 243.0, 252.0];
-const CYAN: [f32; 3] = [34.0, 211.0, 238.0];
+const INK: [f32; 3] = [22.0, 24.0, 28.0];
+const LINE: [f32; 3] = [45.0, 53.0, 60.0];
+const RAISED: [f32; 3] = [36.0, 63.0, 69.0];
+const LIFTED: [f32; 3] = [46.0, 76.0, 82.0];
+const TEXT: [f32; 3] = [244.0, 246.0, 248.0];
+const MUTED: [f32; 3] = [181.0, 191.0, 201.0];
+const FAINT: [f32; 3] = [151.0, 162.0, 174.0];
+const ICE: [f32; 3] = [121.0, 229.0, 237.0];
+const CYAN: [f32; 3] = [87.0, 220.0, 232.0];
 const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
 const GREEN: [f32; 3] = [52.0, 211.0, 153.0];
 const AMBER: [f32; 3] = [251.0, 191.0, 36.0];

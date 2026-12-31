@@ -11,8 +11,10 @@ mod password;
 
 use eframe::egui;
 use heyhand_host::{Config, Event, Server};
+use heyhand_host::{Permission, PermissionKind};
 use heyhand_ui::{
-    caption, card, chip, primary, quiet, text, Brand, Product, Weight, AMBER, CYAN, FAINT, GREEN, INK, MUTED, RED,
+    caption, dialog, dialog_actions, primary, text, Brand, Gesture, Icon, Product, RowStyle, Weight, AMBER, CYAN,
+    FAINT, GREEN, MUTED, RED, TEXT,
 };
 use overlay::Overlay;
 use std::collections::VecDeque;
@@ -37,6 +39,8 @@ struct Line {
 struct Activity {
     /// One entry per open connection.
     peers: Vec<String>,
+    since: Option<Instant>,
+    gesture: Gesture,
     log: VecDeque<Line>,
     /// When a controller last did something other than look.
     acted: Option<Instant>,
@@ -95,7 +99,8 @@ impl Activity {
             }
             Event::Action { summary, watching, studying, pressing, .. } => {
                 // A screenshot the AI asked for is the AI at work, even if it only looks.
-                if studying {
+                if studying || !watching {
+                    self.gesture.trigger();
                     self.acted = Some(Instant::now());
                 }
                 if pressing {
@@ -103,7 +108,6 @@ impl Activity {
                 }
                 // The other side looks at the screen many times a second.
                 if !watching {
-                    self.acted = Some(Instant::now());
                     self.note(summary, false);
                 }
             }
@@ -114,6 +118,12 @@ impl Activity {
             Event::PairingLocked { minutes } => {
                 self.note(format!("Too many wrong tries: no code or password is accepted for {minutes} min"), true)
             }
+        }
+        if self.peers.is_empty() {
+            self.since = None;
+            self.gesture = Gesture::default();
+        } else if !was_controlled {
+            self.since = Some(Instant::now());
         }
         self.overlay.set_controllers(&named(&self.computers()));
         if let Some(ctx) = &self.ctx {
@@ -165,8 +175,12 @@ fn start(activity: &Arc<Mutex<Activity>>) -> Result<Arc<Server>, String> {
             let pause = !pausing.paused();
             pausing.set_paused(pause);
             paused.set_paused(pause);
-            // The window is taken out of the lock first: see `bring_back`.
-            let ctx = lock(&redraw).ctx.clone();
+            // Release the activity lock before asking the window to redraw.
+            let ctx = {
+                let mut activity = lock(&redraw);
+                activity.gesture = Gesture::default();
+                activity.ctx.clone()
+            };
             if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
@@ -234,14 +248,13 @@ fn main() {
     let overlay = Overlay::start();
     lock(&activity).overlay = overlay.clone();
     let server = start(&activity);
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(TITLE)
+    if server.is_ok() {
+        lock(&activity).note("Agent started".into(), false);
+    }
+    let viewport = heyhand_ui::viewport(Product::Agent, TITLE)
         .with_app_id("heyhand-agent")
         .with_inner_size([440.0, 720.0])
         .with_min_inner_size([380.0, 460.0]);
-    if let Some(icon) = heyhand_ui::icon(Product::Agent) {
-        viewport = viewport.with_icon(icon);
-    }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     let result = eframe::run_native(
         "heyhand-agent",
@@ -254,7 +267,9 @@ fn main() {
                 heyhand_update::Updater::start(heyhand_update::Product::Agent, &dir, busy, repaint)
             });
             Ok(Box::new(App {
-                brand: Brand::install(&cc.egui_ctx),
+                brand: Brand::install(&cc.egui_ctx, Product::Agent),
+                panel: None,
+                name: heyhand_host::computer_name(),
                 updater,
                 server,
                 activity,
@@ -286,7 +301,23 @@ fn complain(message: &str) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Panel {
+    Settings,
+    Stop,
+    Forget,
+    Pair,
+}
+
+enum Code {
+    Locked(Duration),
+    Hidden,
+    Visible(String),
+}
+
 struct App {
+    name: String,
+    panel: Option<Panel>,
     brand: Brand,
     /// Looks for newer versions. `None` if the agent has no folder of its own to keep the choice in.
     updater: Option<heyhand_update::Updater>,
@@ -295,225 +326,472 @@ struct App {
     activity: Arc<Mutex<Activity>>,
     overlay: Overlay,
     started: Instant,
-    /// When the pairing link was last copied.
-    copied: Option<Instant>,
+    /// Short-lived feedback on the copy button that was used.
+    copied: Option<(&'static str, Instant)>,
     /// Until when the code is uncovered while someone is connected.
     reveal: Option<Instant>,
     password: password::PasswordPanel,
     quitting: bool,
 }
 
-impl App {
-    fn status(&self, ui: &mut egui::Ui) {
-        let computers = lock(&self.activity).computers();
-        let (color, title, detail) = match &self.server {
-            Err(_) => (RED, "The agent is not running", "Nobody can connect to this computer.".to_owned()),
-            Ok(server) if server.paused() => {
-                (AMBER, "Control is paused", "Nobody can control this computer until you resume.".to_owned())
-            }
-            Ok(_) if !heyhand_host::missing_permissions().is_empty() => (
-                AMBER,
-                "This Mac has to allow the agent",
-                "Until then nobody can use this computer through it.".to_owned(),
-            ),
-            Ok(_) if computers.is_empty() => {
-                (CYAN, "Ready to connect", "Waiting for Heyhand on the computer that has the AI.".to_owned())
-            }
-            Ok(_) => (GREEN, "This computer is being controlled", format!("From {}", computers.join(", "))),
-        };
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                heyhand_ui::dot(ui, color, 6.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.label(text(title, Weight::Bold, 17.0));
-                    ui.add(egui::Label::new(egui::RichText::new(detail).size(13.0).color(MUTED)).wrap());
-                });
-            });
-            if self.server.is_ok() {
-                self.permissions(ui);
-            }
-            if !computers.is_empty() {
-                if self.overlay.failed() {
-                    ui.add_space(4.0);
-                    ui.colored_label(
-                        AMBER,
-                        if cfg!(windows) {
-                            "This version of Windows cannot show the glow and pointer that mark a controlled screen."
-                        } else {
-                            "This desktop cannot show the glow and pointer that mark a controlled screen."
-                        },
-                    );
-                }
-                // The indicator reports a little after the connection is made.
-                ui.ctx().request_repaint_after(Duration::from_secs(1));
-            }
-        });
+/// Show just the permissions still needed. Each row opens the matching pane.
+fn permissions(ui: &mut egui::Ui, brand: &Brand, missing: &[Permission]) {
+    if missing.is_empty() {
+        return;
     }
-
-    /// What macOS has not allowed yet, with the way to allow it.
-    fn permissions(&self, ui: &mut egui::Ui) {
-        let missing = heyhand_host::missing_permissions();
-        if missing.is_empty() {
-            return;
+    for permission in missing {
+        let (icon, title) = match permission.kind {
+            PermissionKind::Screen => (Icon::Monitor, "View the screen"),
+            PermissionKind::Input => (Icon::Keyboard, "Use the mouse and keyboard"),
+        };
+        let mut label = egui::text::LayoutJob::default();
+        label.append(
+            &format!("{title}\n"),
+            0.,
+            egui::TextFormat::simple(egui::FontId::new(14., Weight::SemiBold.family()), TEXT),
+        );
+        label.append(
+            permission.list,
+            0.,
+            egui::TextFormat::simple(egui::FontId::new(12., Weight::Medium.family()), MUTED),
+        );
+        let button = egui::Button::new((brand.glyph(icon, 20., MUTED), egui::WidgetText::from(label)))
+            .right_text((text("Open", Weight::SemiBold, 13.).color(CYAN), brand.glyph(Icon::External, 15., CYAN)))
+            .frame_when_inactive(false)
+            .gap(9.)
+            .wrap();
+        let row = ui.add_sized([ui.available_width(), 50.], button).on_hover_cursor(egui::CursorIcon::PointingHand);
+        row.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                format!("Open {} to {}", permission.list, permission.purpose),
+            )
+        });
+        if row.clicked() {
+            let _ = std::process::Command::new("open").arg(permission.link).spawn();
         }
-        ui.add_space(6.0);
-        ui.separator();
-        for permission in &missing {
-            let steps = format!(
-                "To let it {}, open {} in Privacy & Security and turn on Heyhand Agent. Add it with + if it is not listed.",
-                permission.purpose, permission.list
-            );
-            ui.add(egui::Label::new(steps).wrap());
-            // The name of a list can be long: the button takes the width.
-            if ui.add_sized([ui.available_width(), 36.0], primary(&format!("Open {}", permission.list))).clicked() {
-                let _ = std::process::Command::new("open").arg(permission.link).spawn();
-            }
-        }
-        if ui.add_sized([ui.available_width(), 34.0], egui::Button::new("Ask again")).clicked() {
+    }
+    ui.collapsing(text("Need help?", Weight::SemiBold, 13.).color(MUTED), |ui| {
+        let help = "If Heyhand Agent isn’t listed, click + to add it. If you’ve already enabled access, \
+                    quit and reopen the agent.";
+        ui.add(egui::Label::new(text(help, Weight::Medium, 13.).color(MUTED)).wrap());
+        if ui.add(brand.action(Icon::Refresh, "Request permissions again")).clicked() {
             heyhand_host::ask_for_permissions();
         }
-        ui.label(egui::RichText::new("Then quit the agent and open it again.").size(13.0).color(MUTED));
-        ui.ctx().request_repaint_after(Duration::from_secs(2));
+    });
+}
+
+impl App {
+    fn status(&self, ui: &mut egui::Ui, controlled: bool, missing: &[Permission]) {
+        let (color, title, detail) = match &self.server {
+            Err(_) => (RED, "Agent unavailable", "Nobody can connect to this computer."),
+            Ok(server) if server.paused() => {
+                (AMBER, "Control paused", "No one can control this computer or pair with it until you resume.")
+            }
+            Ok(_) if !missing.is_empty() => (
+                AMBER,
+                "Permissions needed",
+                if controlled {
+                    "Turn on Heyhand Agent in Privacy & Security."
+                } else {
+                    "Turn on Heyhand Agent in Privacy & Security to see your pairing details."
+                },
+            ),
+            Ok(_) if controlled => {
+                (GREEN, "Control active", "Connected computers can see your screen and use your mouse and keyboard.")
+            }
+            Ok(_) => (
+                CYAN,
+                "Ready to connect",
+                "In Heyhand on your other computer, choose Add a computer and enter these details.",
+            ),
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.;
+            heyhand_ui::dot(ui, color, 5.5);
+            ui.label(text(title, Weight::Bold, 23.));
+        });
+        ui.add(egui::Label::new(text(detail, Weight::Medium, 15.).color(MUTED)).wrap());
+        if self.server.is_ok() {
+            permissions(ui, &self.brand, missing);
+        }
+        if controlled {
+            if self.overlay.failed() {
+                ui.add_space(4.0);
+                ui.colored_label(
+                    AMBER,
+                    if cfg!(windows) {
+                        "This version of Windows cannot show the glow and pointer that mark a controlled screen."
+                    } else {
+                        "This desktop cannot show the glow and pointer that mark a controlled screen."
+                    },
+                );
+            }
+            // The indicator reports a little after the connection is made.
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
     }
 
     fn failure(&mut self, ui: &mut egui::Ui, error: String) {
-        card(ui, |ui| {
-            ui.add(egui::Label::new(egui::RichText::new(error).color(RED)).wrap());
-            ui.add_space(4.0);
-            if ui.add(primary("Try again")).clicked() {
-                self.server = start(&self.activity);
-            }
-        });
+        ui.add(egui::Label::new(egui::RichText::new(error).color(RED)).wrap());
+        ui.add_space(4.0);
+        if ui.add(primary("Try again")).clicked() {
+            self.server = start(&self.activity);
+        }
+    }
+    fn copy(&mut self, ui: &mut egui::Ui, label: &'static str, value: &str) {
+        let copied = self.copied.is_some_and(|(key, at)| key == label && at.elapsed() < COPIED_NOTE);
+        if self
+            .brand
+            .tool(ui, if copied { Icon::Check } else { Icon::Copy }, if copied { "Copied" } else { label })
+            .clicked()
+        {
+            ui.ctx().copy_text(value.to_owned());
+            self.copied = Some((label, Instant::now()));
+            ui.ctx().request_repaint_after(COPIED_NOTE);
+        }
     }
 
-    fn pairing(&mut self, ui: &mut egui::Ui) {
-        let Ok(server) = &self.server else { return };
-        let controlled = !lock(&self.activity).peers.is_empty();
-        card(ui, |ui| {
-            ui.label(
-                egui::RichText::new("Enter these in Heyhand on the computer that has the AI.").size(13.0).color(MUTED),
-            );
-            ui.add_space(6.0);
-            caption(ui, "ADDRESS");
-            let port = match server.listen.port() {
-                heyhand_core::DEFAULT_PORT => String::new(),
-                port => format!(":{port}"),
-            };
-            ui.label(text(format!("{}{port}", server.host), Weight::Bold, 26.0));
-            ui.add_space(8.0);
-            caption(ui, "ONE-TIME CODE");
-            ui.horizontal(|ui| {
-                let shown = self.reveal.is_some_and(|until| Instant::now() < until);
-                // Whoever controls this computer sees this window: once someone
-                // is connected, the code for the next one stays covered.
-                if let Some(left) = server.pairing_locked() {
-                    let minutes = left.as_secs().div_ceil(60);
-                    chip(ui, AMBER, &format!("Locked for {minutes} min after wrong tries"));
-                    ui.ctx().request_repaint_after(Duration::from_secs(5));
-                } else if controlled && !shown {
-                    ui.label(text("••••  ••••", Weight::ExtraBold, 32.0).color(FAINT));
-                    ui.add_space(6.0);
+    fn pairing(&mut self, ui: &mut egui::Ui, address: &str, code: Code, paused: bool) {
+        caption(ui, "Address");
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.copy(ui, "Copy address", address);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(address).monospace().size(25.)).truncate())
+                        .on_hover_text(address);
+                });
+            });
+        });
+        ui.add_space(10.);
+        caption(ui, "One-time code");
+        match code {
+            Code::Locked(left) => {
+                let minutes = left.as_secs().div_ceil(60);
+                ui.colored_label(AMBER, format!("Pairing locked for {minutes} min after too many attempts."));
+                ui.ctx().request_repaint_after(Duration::from_secs(5));
+            }
+            Code::Hidden => {
+                ui.horizontal(|ui| {
+                    ui.label(text("••••  ••••", Weight::Bold, 30.).color(FAINT));
                     if ui.button("Show").clicked() {
                         self.reveal = Some(Instant::now() + REVEAL);
                     }
-                } else {
-                    // The two groups a little apart, as they are read out.
-                    let code = heyhand_core::code::display(&server.code()).replace(' ', "  ");
-                    ui.label(text(code, Weight::ExtraBold, 32.0).color(CYAN));
-                    if shown {
-                        ui.ctx().request_repaint_after(Duration::from_secs(1));
-                    }
-                }
-            });
-            ui.add_space(4.0);
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(
-                        "The code works once and then changes. A computer that has connected needs no code again.",
-                    )
-                    .size(12.0)
-                    .color(FAINT),
-                )
-                .wrap(),
-            );
-            ui.add_space(8.0);
-            self.password.show(ui, server, controlled);
+                });
+            }
+            Code::Visible(code) => {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(&code).monospace().size(37.).color(if paused { FAINT } else { CYAN }));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.copy(ui, "Copy one-time code", &code)
+                    });
+                });
+            }
+        }
+        ui.label(text("Paired computers can reconnect without a code.", Weight::Medium, 13.).color(FAINT));
+    }
+
+    fn pairing_details(&mut self, ui: &mut egui::Ui, server: &Server, controlled: bool) {
+        let address = match server.listen.port() {
+            heyhand_core::DEFAULT_PORT => server.host.clone(),
+            port => format!("{}:{port}", server.host),
+        };
+        let shown = self.reveal.is_some_and(|until| Instant::now() < until);
+        if shown {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+        let code = if let Some(left) = server.pairing_locked() {
+            Code::Locked(left)
+        } else if controlled && !shown {
+            Code::Hidden
+        } else {
+            Code::Visible(heyhand_core::code::display(&server.code()))
+        };
+        self.pairing(ui, &address, code, server.paused());
+    }
+
+    fn session(&self, ui: &mut egui::Ui, computers: &[String], elapsed: Duration, gesture: Gesture, paused: bool) {
+        caption(ui, if computers.len() > 1 { "Connected computers" } else { "Connected computer" });
+        ui.horizontal(|ui| {
+            ui.add(self.brand.glyph(Icon::Monitor, 20., MUTED));
+            ui.add(egui::Label::new(text(named(computers), Weight::SemiBold, 19.)).truncate())
+                .on_hover_text(computers.join("\n"));
         });
+        ui.add_space(10.);
+        caption(ui, "Session time");
+        let seconds = elapsed.as_secs();
+        let stamp = format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+        ui.horizontal(|ui| {
+            let size = if ui.available_width() < 345. || seconds >= 360000 { 30. } else { 37. };
+            ui.label(egui::RichText::new(stamp).size(size).monospace().color(if paused { AMBER } else { TEXT }));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.brand.indicator(ui, gesture, paused);
+            });
+        });
+        ui.label(
+            text(if paused { "Remote input is blocked." } else { "Remote session connected" }, Weight::Medium, 13.)
+                .color(FAINT),
+        );
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
+
+    fn copy_link(&mut self, ui: &mut egui::Ui, server: &Server, width: f32) {
+        let copied = self.copied.is_some_and(|(key, at)| key == "link" && at.elapsed() < COPIED_NOTE);
+        let (icon, label) = if copied { (Icon::Check, "Link copied") } else { (Icon::Link, "Copy pairing link") };
+        if ui
+            .add_sized([width, 46.], self.brand.action(icon, label))
+            .on_hover_text("Anyone with this link can control this computer. Keep it private.")
+            .clicked()
+        {
+            ui.ctx().copy_text(server.pairing_url());
+            self.copied = Some(("link", Instant::now()));
+            ui.ctx().request_repaint_after(COPIED_NOTE);
+        }
+    }
+
+    fn controls(&mut self, ui: &mut egui::Ui, server: &Server, controlled: bool, show_pairing: bool) {
         let paused = server.paused();
-        ui.columns(2, |columns| {
-            let pause = if paused { primary("Resume control") } else { egui::Button::new("Pause control") };
-            if columns[0].add_sized([columns[0].available_width(), 38.0], pause).clicked() {
-                server.set_paused(!paused);
-                self.overlay.set_paused(!paused);
+        let toggle = ui
+            .horizontal(|ui| {
+                let width = ui.available_width() - ui.spacing().item_spacing.x;
+                if controlled {
+                    let (icon, label) =
+                        if paused { (Icon::Play, "Resume agent") } else { (Icon::Pause, "Pause agent") };
+                    let toggle = ui.add_sized([width * 0.5, 46.], self.brand.action(icon, label)).clicked();
+                    let stop = egui::Button::image_and_text(self.brand.glyph(Icon::Power, 16., MUTED), "Stop control")
+                        .corner_radius(24);
+                    if ui.add_sized([width * 0.5, 46.], stop).clicked() {
+                        self.panel = Some(Panel::Stop);
+                    }
+                    toggle
+                } else if paused {
+                    ui.add_sized([ui.available_width(), 46.], self.brand.action(Icon::Play, "Allow control")).clicked()
+                } else if !show_pairing {
+                    ui.add_sized([ui.available_width(), 46.], self.brand.action(Icon::Pause, "Pause control")).clicked()
+                } else {
+                    self.copy_link(ui, server, width - 46.);
+                    let button = egui::Button::image(self.brand.glyph(Icon::Pause, 18., TEXT)).corner_radius(24);
+                    let response = ui.add_sized([46., 46.], button);
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Pause control"));
+                    response.on_hover_text("Pause control").clicked()
+                }
+            })
+            .inner;
+        if toggle {
+            server.set_paused(!paused);
+            self.overlay.set_paused(!paused);
+            let mut activity = lock(&self.activity);
+            activity.gesture = Gesture::default();
+            activity.note(if paused { "Control resumed" } else { "Control paused" }.into(), false);
+        }
+    }
+
+    fn activity(&self, ui: &mut egui::Ui, bottom: f32, controlled: bool) {
+        ui.horizontal(|ui| {
+            caption(ui, if controlled { "Agent activity" } else { "Recent activity" });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add(self.brand.glyph(Icon::History, 17., FAINT));
+            });
+        });
+        let height = heyhand_ui::log_height(ui, bottom);
+        let activity = lock(&self.activity);
+        egui::ScrollArea::vertical().id_salt("activity").max_height(height).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 14.;
+            for line in activity.log.iter().rev() {
+                let seconds = line.at.saturating_duration_since(self.started).as_secs();
+                let stamp = format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+                heyhand_ui::log_line(ui, &self.brand, &stamp, &line.text, line.failed);
             }
-            // The link is a password that does not change, and this window is
-            // on the screen the other side sees: copied, never shown.
-            let copied = self.copied.map(|at| at.elapsed()).filter(|age| *age < COPIED_NOTE);
-            let label = if copied.is_some() { "Copied" } else { "Copy pairing link" };
-            let copy = columns[1].add_sized([columns[1].available_width(), 38.0], egui::Button::new(label));
-            if copy.on_hover_text("For connecting without a code. Treat it like a password.").clicked() {
-                columns[1].ctx().copy_text(server.pairing_url());
-                self.copied = Some(Instant::now());
-            }
-            if let Some(age) = copied {
-                columns[1].ctx().request_repaint_after(COPIED_NOTE - age);
+            if activity.log.is_empty() {
+                ui.label(text("No activity yet", Weight::Medium, 13.).color(FAINT));
             }
         });
     }
 
-    fn activity(&self, ui: &mut egui::Ui, bottom: f32) {
-        card(ui, |ui| {
-            caption(ui, "ACTIVITY");
-            let activity = lock(&self.activity);
-            if activity.log.is_empty() {
-                ui.label(egui::RichText::new("Nothing yet.").size(13.0).color(FAINT));
-            }
-            let height = heyhand_ui::log_height(ui, bottom);
-            egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).max_height(height).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                for line in &activity.log {
-                    let seconds = line.at.duration_since(self.started).as_secs();
-                    let stamp = format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
-                    heyhand_ui::log_line(ui, &stamp, &line.text, line.failed);
+    fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn panel(&mut self, ctx: &egui::Context, show_pairing: bool) {
+        let Some(panel) = self.panel else { return };
+        let controlled = !lock(&self.activity).peers.is_empty();
+        let closed = dialog(ctx, "agent-panel", 306., |ui| {
+            let title = match panel {
+                Panel::Settings => "Settings",
+                Panel::Stop => "Stop control?",
+                Panel::Forget => "Forget all computers?",
+                Panel::Pair => "Pair another computer",
+            };
+            self.brand.dialog_title(ui, title);
+            match panel {
+                Panel::Settings => {
+                    if let Some(server) = self.server.as_ref().ok().filter(|_| show_pairing) {
+                        self.password.show(ui, &self.brand, server, controlled);
+                        ui.add_space(2.);
+                    }
+                    ui.spacing_mut().item_spacing.y = 3.;
+                    if show_pairing
+                        && controlled
+                        && self.brand.menu_row(ui, Icon::Plus, "Pair another computer", RowStyle::Navigate).clicked()
+                    {
+                        self.panel = Some(Panel::Pair);
+                    }
+                    self.brand.website(ui);
+                    if self.server.is_ok()
+                        && self.brand.menu_row(ui, Icon::Trash, "Forget all computers", RowStyle::Danger).clicked()
+                    {
+                        self.panel = Some(Panel::Forget);
+                    }
+                    if self.brand.menu_row(ui, Icon::Power, "Quit agent", RowStyle::Danger).clicked() {
+                        if controlled {
+                            self.panel = Some(Panel::Stop);
+                        } else {
+                            self.quit(ctx);
+                        }
+                    }
                 }
-            });
+                Panel::Pair => {
+                    if let Ok(server) = self.server.clone() {
+                        self.pairing_details(ui, &server, controlled);
+                        self.copy_link(ui, &server, ui.available_width());
+                    }
+                }
+                Panel::Stop => {
+                    ui.label("Quit the agent to end all sessions. Paired computers can reconnect when you reopen it.");
+                    if dialog_actions(ui, "Quit agent", true) {
+                        self.quit(ctx);
+                    }
+                }
+                Panel::Forget => {
+                    ui.label("End all sessions and replace the pairing link. Your saved password will still work.");
+                    if dialog_actions(ui, "Forget all", true) {
+                        if let Ok(server) = &self.server {
+                            let (message, failed) = match server.forget_controllers() {
+                                Ok(()) => ("All computers forgotten".to_owned(), false),
+                                Err(error) => (format!("Could not forget computers: {error:#}"), true),
+                            };
+                            lock(&self.activity).note(message, failed);
+                        }
+                        ui.close();
+                    }
+                }
+            }
         });
+        if closed {
+            self.panel = None;
+            self.reveal = None;
+            self.password = Default::default();
+        }
     }
 
     fn foot(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            // Ends every computer's access: each needs the code again.
-            if let Ok(server) = &self.server {
-                if ui
-                    .add(quiet("Forget all computers"))
-                    .on_hover_text("Every computer needs the code to connect again.")
-                    .clicked()
-                {
-                    let note = match server.forget_controllers() {
-                        Ok(()) => ("Forgot all computers: each needs the code to connect again".to_owned(), false),
-                        Err(error) => (format!("Could not forget the computers: {error:#}"), true),
-                    };
-                    lock(&self.activity).note(note.0, note.1);
-                }
-            }
-            if ui.add(quiet("Quit agent")).on_hover_text("The close button only minimizes this window.").clicked() {
-                self.quitting = true;
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            let settings = egui::Button::image_and_text(
+                self.brand.glyph(Icon::Settings, 17., MUTED),
+                text("Settings", Weight::Medium, 14.).color(MUTED),
+            )
+            .frame_when_inactive(false);
+            if ui.add(settings).clicked() {
+                self.panel = Some(Panel::Settings);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                heyhand_ui::site(ui);
                 if let Some(updater) = &self.updater {
-                    heyhand_ui::version(ui, updater);
+                    let hold = lock(&self.activity)
+                        .in_use()
+                        .then_some("Installation waits for five minutes without agent activity.");
+                    heyhand_ui::version(ui, &self.brand, updater, hold);
+                } else {
+                    heyhand_ui::site(ui);
                 }
             });
         });
     }
+
+    fn layout(&mut self, ui: &mut egui::Ui, top_padding: i8) {
+        let (computers, since, gesture) = {
+            let activity = lock(&self.activity);
+            (activity.computers(), activity.since, activity.gesture)
+        };
+        let controlled = !computers.is_empty();
+        // Use one permission snapshot for the main view, footer and any open dialog.
+        let missing = if self.server.is_ok() { heyhand_host::missing_permissions() } else { Vec::new() };
+        let show_pairing = self.server.is_ok() && missing.is_empty();
+        if cfg!(target_os = "macos") && self.server.is_ok() {
+            // Notice a grant or revocation even while the window is idle.
+            ui.ctx().request_repaint_after(Duration::from_secs(2));
+        }
+        if !controlled || !show_pairing {
+            self.reveal = None;
+            if matches!(self.panel, Some(Panel::Pair)) {
+                self.panel = None;
+            }
+        }
+        if !controlled && matches!(self.panel, Some(Panel::Stop)) {
+            self.panel = None;
+        }
+        if controlled || !show_pairing {
+            self.password = Default::default();
+        }
+        if !show_pairing {
+            self.copied = None;
+        }
+        let edge = |top, bottom| egui::Frame::new().inner_margin(egui::Margin { left: 28, right: 28, top, bottom });
+        egui::Panel::bottom("foot").frame(edge(6, 14)).show_separator_line(false).show(ui, |ui| self.foot(ui));
+        // Keep the emergency controls visible at minimum height or with permission prompts.
+        let compact = ui.available_height() < 525. || !missing.is_empty();
+        if compact {
+            if let Ok(server) = self.server.clone() {
+                egui::Panel::bottom("fixed-controls")
+                    .frame(edge(8, 8))
+                    .show_separator_line(false)
+                    .show(ui, |ui| self.controls(ui, &server, controlled, show_pairing));
+            }
+        }
+        // Leave a gutter between the floating scroll bar and the right edge of the controls.
+        let mut frame = edge(if compact { 12 } else { 25 } - top_padding, 4);
+        frame.inner_margin.right = 14;
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            heyhand_ui::column(ui, |ui, bottom| {
+                ui.set_max_width(ui.available_width() - 14.);
+                ui.horizontal(|ui| {
+                    self.brand.logo(ui, Some("Agent"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(text(&self.name, Weight::Medium, 13.).color(MUTED)).truncate())
+                            .on_hover_text(&self.name);
+                        if ui.available_width() > 18. {
+                            ui.add(self.brand.glyph(Icon::Laptop, 16., MUTED));
+                        }
+                    });
+                });
+                ui.add_space(if compact { 6. } else { 30. });
+                self.status(ui, controlled, &missing);
+                ui.add_space(if compact { 6. } else { 22. });
+                match self.server.clone() {
+                    Err(error) => self.failure(ui, error),
+                    Ok(server) => {
+                        if let Some(since) = since {
+                            self.session(ui, &computers, since.elapsed(), gesture, server.paused());
+                        } else if show_pairing {
+                            self.pairing_details(ui, &server, false);
+                        }
+                        if !compact {
+                            ui.add_space(18.);
+                            self.controls(ui, &server, controlled, show_pairing);
+                        }
+                    }
+                }
+                ui.add_space(26.);
+                self.activity(ui, bottom, controlled);
+            });
+        });
+        self.panel(ui.ctx(), show_pairing);
+    }
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         lock(&self.activity).ctx.get_or_insert_with(|| ctx.clone());
         // Closing the window would stop the agent, and whoever controls this
@@ -522,37 +800,55 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
-        let edge =
-            |top, bottom| egui::Frame::new().fill(INK).inner_margin(egui::Margin { left: 18, right: 18, top, bottom });
-        egui::Panel::bottom("foot").frame(edge(8, 14)).show_separator_line(false).show(ui, |ui| self.foot(ui));
-        egui::CentralPanel::default().frame(edge(18, 4)).show(ui, |ui| {
-            heyhand_ui::column(ui, |ui, bottom| {
-                ui.spacing_mut().item_spacing.y = 12.0;
-                ui.horizontal(|ui| {
-                    self.brand.logo(ui, Some("Agent"));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), heyhand_ui::by_neurlap);
-                });
-                ui.add_space(2.0);
-                self.status(ui);
-                if let Some(updater) = &self.updater {
-                    let in_use = lock(&self.activity).in_use();
-                    let hold = in_use
-                        .then_some("It can be installed once this computer has been left alone for a few minutes.");
-                    heyhand_ui::update_notice(ui, updater, hold);
-                }
-                match self.server.as_ref().err().cloned() {
-                    Some(error) => self.failure(ui, error),
-                    None => self.pairing(ui),
-                }
-                self.activity(ui, bottom);
-            });
-        });
+        let top_padding = self.brand.background(ui, frame);
+        self.layout(ui, top_padding);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_rows_fit_the_smallest_window_and_clear_when_granted() {
+        let ctx = egui::Context::default();
+        let brand = Brand::install(&ctx, Product::Agent);
+        let required = [
+            Permission {
+                kind: PermissionKind::Screen,
+                purpose: "see the screen",
+                list: "Screen & System Audio Recording",
+                link: "",
+            },
+            Permission {
+                kind: PermissionKind::Input,
+                purpose: "use the mouse and keyboard",
+                list: "System & App Protection Override",
+                link: "",
+            },
+        ];
+        let width = 380. - 2. * 28.;
+        for missing in [&required[..], &required[1..], &required[0..1], &required[0..0]] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(width);
+                permissions(ui, &brand, missing);
+                assert!(ui.min_rect().width() <= width);
+                assert!(ui.min_rect().height() < 170.);
+            });
+            output.textures_delta.clear();
+            let mut labels = String::new();
+            for item in output.shapes {
+                if let egui::Shape::Text(shape) = item.shape {
+                    labels.push_str(shape.galley.text());
+                }
+            }
+            assert_eq!(labels.matches("Open").count(), missing.len());
+            for permission in &required {
+                assert_eq!(labels.contains(permission.list), missing.iter().any(|p| p.list == permission.list));
+            }
+            assert_eq!(labels.contains("Need help?"), !missing.is_empty());
+        }
+    }
 
     fn connected(peer: &str) -> Event {
         Event::Connected { peer: peer.into() }
@@ -562,10 +858,13 @@ mod tests {
     fn a_computer_with_two_connections_is_reported_once() {
         let mut activity = Activity::default();
         activity.on_event(connected("192.168.1.5:50000"));
+        let since = activity.since.unwrap();
         activity.on_event(connected("192.168.1.5:50001"));
         activity.on_event(Event::Disconnected { peer: "192.168.1.5:50000".into() });
+        assert_eq!(activity.since, Some(since));
         assert_eq!(activity.log.len(), 1, "still connected through the other one");
         activity.on_event(Event::Disconnected { peer: "192.168.1.5:50001".into() });
+        assert!(activity.since.is_none());
         let lines: Vec<&str> = activity.log.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(lines, ["192.168.1.5 connected", "192.168.1.5 disconnected"]);
     }
@@ -581,9 +880,15 @@ mod tests {
             studying: false,
             pressing: false,
         };
+        activity.on_event(connected("10.0.0.2:1"));
+        activity.log.clear();
         activity.on_event(action("Look at the screen", true));
+        assert!(!activity.gesture.active());
         activity.on_event(action("Press ctrl+s", false));
-        assert_eq!(activity.log.len(), 1);
+        assert!(activity.gesture.active());
+        activity.on_event(Event::Disconnected { peer: "10.0.0.2:1".into() });
+        assert!(!activity.gesture.active());
+        assert_eq!(activity.log.len(), 2);
         assert_eq!(activity.log[0].text, "Press ctrl+s");
     }
 

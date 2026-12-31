@@ -437,7 +437,7 @@ fn pair(
         bail!("protocol version {version} is not supported");
     }
     if shared.paused.load(Ordering::Relaxed) {
-        let message = "control is paused at the remote computer: someone there has to resume it".into();
+        let message = heyhand_core::CONTROL_PAUSED.into();
         write_json(stream, &Response::Error { message })?;
         bail!("refused to pair while paused");
     }
@@ -520,7 +520,7 @@ fn serve_requests(
             bail!("forgotten");
         }
         if shared.paused.load(Ordering::Relaxed) {
-            let message = "control is paused at the remote computer: someone there has to resume it".into();
+            let message = heyhand_core::CONTROL_PAUSED.into();
             write_json(stream, &Response::Error { message })?;
             continue;
         }
@@ -762,9 +762,16 @@ fn lan_address() -> Option<IpAddr> {
     socket.local_addr().ok().map(|addr| addr.ip()).filter(|ip| !ip.is_unspecified())
 }
 
+#[derive(Clone, Copy)]
+pub enum PermissionKind {
+    Screen,
+    Input,
+}
+
 /// Something the person at this computer still has to allow before it can
 /// be controlled. Only macOS asks.
 pub struct Permission {
+    pub kind: PermissionKind,
     /// What it lets the agent do.
     pub purpose: &'static str,
     /// The list in the system's settings that the agent is turned on in.
@@ -775,10 +782,7 @@ pub struct Permission {
 
 pub fn missing_permissions() -> Vec<Permission> {
     #[cfg(target_os = "macos")]
-    return macos::missing_permissions()
-        .into_iter()
-        .map(|p| Permission { purpose: p.purpose, list: p.list, link: p.link })
-        .collect();
+    return macos::missing_permissions();
     #[cfg(not(target_os = "macos"))]
     Vec::new()
 }

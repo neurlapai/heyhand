@@ -3,39 +3,38 @@
 //! symbol, and the few widgets both windows are built from.
 
 use eframe::egui::{
-    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Margin, RichText, Stroke,
-    TextStyle, Ui, Vec2,
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, RichText, Stroke, TextStyle,
+    Ui, Vec2,
 };
 use eframe::epaint::text::VariationCoords;
 use std::sync::Arc;
+mod art;
+mod popup;
+pub use art::{Gesture, Icon};
+pub use popup::{dialog, dialog_actions, popup, RowStyle};
 
 /// Where the product lives on the web.
 pub const SITE: &str = "heyhand.ai";
 
-// The kit's four colours.
-pub const INK: Color32 = Color32::from_rgb(0x09, 0x1E, 0x29);
-pub const TEAL: Color32 = Color32::from_rgb(0x0E, 0x74, 0x90);
-pub const CYAN: Color32 = Color32::from_rgb(0x22, 0xD3, 0xEE);
-pub const ICE: Color32 = Color32::from_rgb(0xA5, 0xF3, 0xFC);
-
-// Steps between ink and ice for the surfaces of a dark window.
-/// Behind the mirror: darker than the window, so a remote screen stands out.
-pub const WELL: Color32 = Color32::from_rgb(0x05, 0x14, 0x1C);
-pub const SURFACE: Color32 = Color32::from_rgb(0x0E, 0x2A, 0x38);
-pub const RAISED: Color32 = Color32::from_rgb(0x15, 0x38, 0x49);
-pub const LINE: Color32 = Color32::from_rgb(0x1F, 0x45, 0x57);
-pub const TEXT: Color32 = Color32::from_rgb(0xEA, 0xF6, 0xF9);
-/// The grey-blue the kit sets "by Neurlap" in on dark.
-pub const MUTED: Color32 = Color32::from_rgb(0xA8, 0xC2, 0xCD);
-pub const FAINT: Color32 = Color32::from_rgb(0x6F, 0x8F, 0x9C);
-
+// The same charcoal canvas runs behind the sidebar, mirror and session controls.
+pub const INK: Color32 = Color32::from_rgb(22, 24, 28);
+pub const TEAL: Color32 = Color32::from_rgb(14, 116, 144);
+pub const CYAN: Color32 = Color32::from_rgb(87, 220, 232);
+pub const ICE: Color32 = Color32::from_rgb(121, 229, 237);
+pub const WELL: Color32 = Color32::from_rgb(17, 19, 23);
+pub const SURFACE: Color32 = Color32::from_rgb(32, 36, 41);
+pub const RAISED: Color32 = Color32::from_rgb(40, 45, 51);
+pub const SELECTED: Color32 = Color32::from_rgb(38, 55, 61);
+pub const ACCENT: Color32 = Color32::from_rgb(36, 63, 69);
+pub const TEXT: Color32 = Color32::from_rgb(244, 246, 248);
+pub const MUTED: Color32 = Color32::from_rgb(181, 191, 201);
+pub const FAINT: Color32 = Color32::from_rgb(151, 162, 174);
 // What a state means keeps its usual colour; cyan is the accent only.
 pub const GREEN: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
 pub const AMBER: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
 pub const RED: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
 
-const RADIUS: u8 = 8;
-const CARD_RADIUS: u8 = 14;
+const RADIUS: u8 = 10;
 
 /// The brand typeface, with every weight in the one file.
 pub static JAKARTA: &[u8] = include_bytes!("../../../assets/fonts/PlusJakartaSans.ttf");
@@ -102,8 +101,26 @@ pub enum Product {
     Agent,
 }
 
+/// Keep the native window and its controls. On macOS the app paints all
+/// the way to the top edge, with the title still available to the OS.
+pub fn viewport(product: Product, title: &str) -> egui::ViewportBuilder {
+    let mut window = egui::ViewportBuilder::default().with_title(title);
+    if let Some(icon) = icon(product) {
+        window = window.with_icon(icon);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        window = window
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
+            .with_titlebar_buttons_shown(true);
+    }
+    window
+}
+
 /// The icon for the window, taskbar and Dock.
-pub fn icon(product: Product) -> Option<Arc<egui::IconData>> {
+fn icon(product: Product) -> Option<Arc<egui::IconData>> {
     let png = match product {
         Product::App => APP_ICON,
         Product::Agent => AGENT_ICON,
@@ -115,6 +132,7 @@ pub fn icon(product: Product) -> Option<Arc<egui::IconData>> {
 
 /// What a window keeps of the brand once it is open.
 pub struct Brand {
+    art: art::Art,
     symbol: egui::TextureHandle,
     /// The symbol's shape in plain white, to draw a rim around it.
     shape: egui::TextureHandle,
@@ -122,7 +140,7 @@ pub struct Brand {
 
 impl Brand {
     /// Gives the window the brand's type and colours, and loads the symbol.
-    pub fn install(ctx: &egui::Context) -> Self {
+    pub fn install(ctx: &egui::Context, product: Product) -> Self {
         ctx.set_fonts(fonts());
         // One look whatever the system prefers: the kit's dark one.
         ctx.set_theme(egui::Theme::Dark);
@@ -138,7 +156,11 @@ impl Brand {
         let texture = |name: &str, image: &image::RgbaImage| {
             ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied(size, image), egui::TextureOptions::LINEAR)
         };
-        Self { symbol: texture("symbol", &image), shape: texture("symbol-shape", &white) }
+        Self {
+            art: art::Art::new(ctx, product),
+            symbol: texture("symbol", &image),
+            shape: texture("symbol-shape", &white),
+        }
     }
 
     /// The symbol as a mouse pointer, `side` points wide and high, pointing at
@@ -175,12 +197,7 @@ impl Brand {
             self.symbol(ui, 30.0, Color32::WHITE);
             ui.label(text("Heyhand", Weight::ExtraBold, 22.0).color(Color32::WHITE));
             if let Some(role) = role {
-                ui.add_space(1.0);
-                egui::Frame::new()
-                    .fill(CYAN.gamma_multiply(0.14))
-                    .corner_radius(CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(8, 3))
-                    .show(ui, |ui| ui.label(text(role, Weight::Bold, 12.0).color(ICE)));
+                ui.label(text(role, Weight::Medium, 18.).color(MUTED));
             }
         });
     }
@@ -213,7 +230,7 @@ fn style(style: &mut egui::Style) {
     .into();
     let spacing = &mut style.spacing;
     spacing.item_spacing = Vec2::new(8.0, 8.0);
-    spacing.button_padding = Vec2::new(14.0, 8.0);
+    spacing.button_padding = Vec2::new(8.0, 7.0);
     spacing.interact_size.y = 34.0;
     spacing.scroll.bar_width = 6.0;
 
@@ -222,9 +239,9 @@ fn style(style: &mut egui::Style) {
     visuals.weak_text_color = Some(MUTED);
     visuals.panel_fill = INK;
     visuals.window_fill = SURFACE;
-    visuals.window_stroke = Stroke::new(1.0, LINE);
+    visuals.window_stroke = Stroke::NONE;
     visuals.extreme_bg_color = WELL;
-    visuals.text_edit_bg_color = Some(WELL);
+    visuals.text_edit_bg_color = Some(RAISED);
     visuals.faint_bg_color = SURFACE;
     visuals.hyperlink_color = CYAN;
     visuals.warn_fg_color = AMBER;
@@ -246,77 +263,38 @@ fn style(style: &mut egui::Style) {
     }
     widgets.noninteractive.bg_fill = SURFACE;
     widgets.noninteractive.weak_bg_fill = SURFACE;
-    widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+    widgets.noninteractive.bg_stroke = Stroke::NONE;
     widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
     widgets.inactive.bg_fill = RAISED;
     widgets.inactive.weak_bg_fill = RAISED;
-    widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
-    let lifted = Color32::from_rgb(0x1C, 0x48, 0x5C);
+    widgets.inactive.bg_stroke = Stroke::NONE;
+    let lifted = Color32::from_rgb(52, 60, 67);
     widgets.hovered.bg_fill = lifted;
     widgets.hovered.weak_bg_fill = lifted;
-    widgets.hovered.bg_stroke = Stroke::new(1.0, TEAL);
+    widgets.hovered.bg_stroke = Stroke::NONE;
     widgets.active.bg_fill = TEAL;
     widgets.active.weak_bg_fill = TEAL;
     widgets.active.bg_stroke = Stroke::new(1.0, CYAN);
     widgets.open = widgets.hovered;
 }
 
-/// A rounded panel that groups what belongs together.
-pub fn card<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(CornerRadius::same(CARD_RADIUS))
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            contents(ui)
-        })
-        .inner
-}
-
-/// The small title over a card or a field.
+/// A field or section label.
 pub fn caption(ui: &mut Ui, title: &str) {
-    ui.label(text(title, Weight::SemiBold, 12.0).color(MUTED));
+    ui.label(text(title, Weight::SemiBold, 14.0).color(MUTED));
 }
 
-/// The one button a card is there for.
+/// The primary action.
 pub fn primary(label: &str) -> egui::Button<'static> {
-    egui::Button::new(text(label, Weight::Bold, 14.0).color(INK)).fill(CYAN).stroke(Stroke::NONE)
-}
-
-/// A button for something that ends or removes.
-pub fn quiet(label: &str) -> egui::Button<'static> {
-    egui::Button::new(text(label, Weight::SemiBold, 13.0).color(MUTED))
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::new(1.0, LINE))
-}
-
-/// A state, as a coloured dot and a few words in a pill.
-pub fn chip(ui: &mut Ui, color: Color32, label: &str) {
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.13))
-        .corner_radius(CornerRadius::same(255))
-        .inner_margin(Margin::symmetric(11, 5))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 7.0;
-                dot(ui, color, 4.0);
-                ui.add(egui::Label::new(text(label, Weight::SemiBold, 13.0).color(color)).wrap());
-            });
-        });
+    egui::Button::new(text(label, Weight::Bold, 14.0).color(INK)).fill(CYAN).corner_radius(24).stroke(Stroke::NONE)
 }
 
 /// Painted, not typed: fonts differ on which round signs they have.
 pub fn dot(ui: &mut Ui, color: Color32, radius: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(radius * 2.0 + 2.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), radius + 3.0, color.gamma_multiply(0.25));
+    if radius > 3.0 {
+        ui.painter().circle_filled(rect.center(), radius * 1.9, color.gamma_multiply(0.18));
+    }
     ui.painter().circle_filled(rect.center(), radius, color);
-}
-
-/// The kit's credit, for beside the logo.
-pub fn by_neurlap(ui: &mut Ui) {
-    ui.label(text("by Neurlap", Weight::SemiBold, 12.0).color(FAINT));
 }
 
 /// The site, for the foot of a window.
@@ -324,86 +302,132 @@ pub fn site(ui: &mut Ui) {
     ui.hyperlink_to(text(SITE, Weight::SemiBold, 12.0).color(FAINT), format!("https://{SITE}"));
 }
 
-/// The version, for the foot of a window. A click on it opens what there is to
-/// say and to choose about updates.
-pub fn version(ui: &mut Ui, updater: &heyhand_update::Updater) {
+/// The version becomes a visible call to action when a release is ready.
+fn version_label(status: &heyhand_update::Status) -> (String, Color32) {
     use heyhand_update::Stage;
-    let status = updater.status();
-    let label = text(format!("v{}", heyhand_update::VERSION), Weight::SemiBold, 12.0).color(FAINT);
-    ui.menu_button(label, |ui| {
-        ui.set_max_width(260.0);
-        let (color, words) = match &status.stage {
-            Stage::Off => (MUTED, "This build does not update itself.".to_owned()),
-            Stage::Idle => (MUTED, "Heyhand looks for updates by itself.".to_owned()),
-            Stage::Checking => (MUTED, "Looking for updates…".to_owned()),
-            Stage::Current => (MUTED, "This is the newest version.".to_owned()),
-            Stage::Available | Stage::Downloading(_) => {
-                (TEXT, format!("Version {} is available.", status.version.as_deref().unwrap_or_default()))
-            }
-            Stage::Failed(error) => (RED, error.clone()),
-        };
-        ui.add(egui::Label::new(RichText::new(words).size(13.0).color(color)).wrap());
-        if status.stage == Stage::Off {
-            return;
-        }
-        let busy = matches!(status.stage, Stage::Checking | Stage::Downloading(_));
-        if ui.add_enabled(!busy, egui::Button::new("Look for updates now")).clicked() {
-            updater.check();
-        }
-        let mut auto = status.auto;
-        if ui.checkbox(&mut auto, "Install updates automatically").clicked() {
-            updater.set_auto(auto);
-        }
-    });
-}
-
-/// Says that a newer version is there, and offers to install it. Shows nothing
-/// when there is none. `hold` is why it cannot be installed right now, if it cannot.
-pub fn update_notice(ui: &mut Ui, updater: &heyhand_update::Updater, hold: Option<&str>) {
-    use heyhand_update::Stage;
-    let status = updater.status();
-    let Some(version) = status.version.as_deref() else { return };
-    if !matches!(status.stage, Stage::Available | Stage::Downloading(_) | Stage::Failed(_)) {
-        return;
+    match (&status.stage, &status.version) {
+        (Stage::Downloading(p), _) => (format!("Downloading {p}%"), ICE),
+        (Stage::Available, Some(v)) => (format!("Update to {v}"), ICE),
+        (Stage::Failed(_), _) => ("Update failed".into(), RED),
+        (Stage::Checking, _) => ("Checking…".into(), MUTED),
+        _ => (format!("v{}", heyhand_update::VERSION), FAINT),
     }
-    card(ui, |ui| {
-        ui.label(text(format!("Version {version} is available"), Weight::Bold, 15.0));
-        let muted = |ui: &mut Ui, words: &str| {
-            ui.add(egui::Label::new(RichText::new(words).size(13.0).color(MUTED)).wrap());
-        };
-        if !status.notes.is_empty() {
-            muted(ui, &status.notes);
-        }
-        let wide = [ui.available_width(), 34.0];
-        match &status.stage {
-            Stage::Downloading(percent) => muted(ui, &format!("Downloading… {percent}%")),
-            stage => {
-                if let Stage::Failed(error) = stage {
-                    ui.add(egui::Label::new(RichText::new(error).size(13.0).color(RED)).wrap());
+}
+
+pub fn version(ui: &mut Ui, brand: &Brand, updater: &heyhand_update::Updater, hold: Option<&str>) {
+    use heyhand_update::Stage;
+    let status = updater.status();
+    let (label, color) = version_label(&status);
+    let label = text(label, Weight::SemiBold, 12.).color(color);
+    let button = if color == ICE || color == RED {
+        egui::Button::image_and_text(brand.glyph(Icon::Update, 16., color), label)
+            .fill(ACCENT)
+            .corner_radius(22)
+            .truncate()
+    } else {
+        egui::Button::new(label).frame_when_inactive(false)
+    };
+    let response = ui.add(button);
+    popup(&response, egui::RectAlign::TOP_END, 292., |ui| {
+        brand.popup_title(ui, "Software update");
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(9, 5)).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 9.;
+            ui.label(text(format!("Installed version {}", heyhand_update::VERSION), Weight::Medium, 13.).color(FAINT));
+            if status.version.is_some()
+                && matches!(status.stage, Stage::Available | Stage::Downloading(_) | Stage::Failed(_))
+            {
+                update_notice(ui, updater, &status, hold);
+            } else {
+                let message = match &status.stage {
+                    Stage::Off => "Automatic updates are disabled in this build.",
+                    Stage::Idle => "Heyhand checks for updates automatically.",
+                    Stage::Checking => "Checking for updates…",
+                    Stage::Current => "You’re up to date.",
+                    Stage::Failed(error) => error,
+                    _ => "",
+                };
+                let ink = if matches!(status.stage, Stage::Failed(_)) { RED } else { MUTED };
+                ui.add(egui::Label::new(text(message, Weight::Medium, 13.).color(ink)).wrap());
+            }
+        });
+        if status.stage != Stage::Off {
+            ui.add_space(4.);
+            let busy = matches!(status.stage, Stage::Checking | Stage::Downloading(_));
+            ui.add_enabled_ui(!busy, |ui| {
+                if brand.menu_row(ui, Icon::Refresh, "Check for updates", RowStyle::Action).clicked() {
+                    updater.check();
                 }
-                let again = matches!(stage, Stage::Failed(_));
-                let button = primary(if again { "Try again" } else { "Install and restart" });
-                let pressed = ui.add_enabled(hold.is_none(), |ui: &mut Ui| ui.add_sized(wide, button));
-                if pressed.on_disabled_hover_text(hold.unwrap_or_default()).clicked() {
-                    updater.install();
-                }
-                match hold {
-                    Some(why) if status.auto => muted(ui, &format!("{why} It installs by itself after that.")),
-                    Some(why) => muted(ui, why),
-                    None => {}
-                }
+            });
+            if brand.menu_row(ui, Icon::Update, "Install automatically", RowStyle::Toggle(status.auto)).clicked() {
+                updater.set_auto(!status.auto);
             }
         }
     });
 }
 
-/// One line of what has happened, with its time before it.
-pub fn log_line(ui: &mut Ui, stamp: &str, line: &str, failed: bool) {
+fn update_notice(ui: &mut Ui, updater: &heyhand_update::Updater, status: &heyhand_update::Status, hold: Option<&str>) {
+    use heyhand_update::Stage;
+    let Some(version) = status.version.as_deref() else { return };
+    ui.label(text(format!("Version {version} is available"), Weight::Bold, 15.0));
+    let muted = |ui: &mut Ui, words: &str| {
+        ui.add(egui::Label::new(RichText::new(words).size(13.0).color(MUTED)).wrap());
+    };
+    if !status.notes.is_empty() {
+        egui::ScrollArea::vertical().max_height(118.).show(ui, |ui| muted(ui, &status.notes));
+    }
+    let wide = [ui.available_width(), 40.0];
+    match &status.stage {
+        Stage::Downloading(percent) => {
+            ui.add(egui::ProgressBar::new(f32::from(*percent) / 100.).show_percentage().fill(CYAN));
+        }
+        stage => {
+            if let Stage::Failed(error) = stage {
+                ui.add(egui::Label::new(RichText::new(error).size(13.0).color(RED)).wrap());
+            }
+            let again = matches!(stage, Stage::Failed(_));
+            let button = primary(if again { "Try again" } else { "Install and restart" });
+            let pressed = ui.add_enabled(hold.is_none(), |ui: &mut Ui| ui.add_sized(wide, button));
+            if pressed.on_disabled_hover_text(hold.unwrap_or_default()).clicked() {
+                updater.install();
+            }
+            match hold {
+                Some(why) if status.auto => muted(ui, &format!("{why} It installs by itself after that.")),
+                Some(why) => muted(ui, why),
+                None => {}
+            }
+        }
+    }
+}
+
+pub fn log_line(ui: &mut Ui, brand: &Brand, stamp: &str, line: &str, failed: bool) {
+    let icon = if failed {
+        Icon::Warning
+    } else if line == "Agent started" {
+        Icon::Power
+    } else if line == "Control paused" {
+        Icon::Pause
+    } else if line == "Control resumed" {
+        Icon::Play
+    } else if line.contains("disconnected") {
+        Icon::Unplug
+    } else if line.contains("connected") || line.contains("paired") {
+        Icon::Link
+    } else if line.contains("screenshot") {
+        Icon::Camera
+    } else if line.contains("key") || line.contains("type ") {
+        Icon::Keyboard
+    } else {
+        Icon::Action
+    };
     ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        ui.label(RichText::new(stamp).monospace().size(11.5).color(FAINT));
-        let color = if failed { RED } else { TEXT };
-        ui.add(egui::Label::new(RichText::new(line).size(13.0).color(color)).wrap());
+        ui.add(brand.glyph(icon, 16., if failed { RED } else { CYAN }));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            ui.label(RichText::new(stamp).monospace().size(11.5).color(FAINT));
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
+                let color = if failed { RED } else { TEXT };
+                ui.add(egui::Label::new(RichText::new(line).size(13.).color(color)).wrap());
+            });
+        });
     });
 }
 
@@ -417,9 +441,27 @@ pub fn column(ui: &mut Ui, contents: impl FnOnce(&mut Ui, f32)) {
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| contents(ui, bottom));
 }
 
-/// The height for the lines of a log that is the last card of a [`column`]:
+/// The height for the lines of a log that is the last section of a [`column`]:
 /// what is left down to `bottom`, and no less than a few lines.
 pub fn log_height(ui: &Ui, bottom: f32) -> f32 {
-    // Under the lines come the card's own margin and border.
-    (bottom - ui.cursor().top() - 18.0).max(LOG_MIN)
+    (bottom - ui.cursor().top() - 4.0).max(LOG_MIN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use heyhand_update::{Stage, Status};
+
+    #[test]
+    fn footer_tracks_release_availability_and_progress() {
+        let mut status = Status { stage: Stage::Off, version: None, notes: String::new(), auto: false };
+        assert_eq!(version_label(&status).0, format!("v{}", heyhand_update::VERSION));
+        status.version = Some("1.4.0".into());
+        status.stage = Stage::Available;
+        assert_eq!(version_label(&status).0, "Update to 1.4.0");
+        status.stage = Stage::Downloading(42);
+        assert_eq!(version_label(&status).0, "Downloading 42%");
+        status.stage = Stage::Failed("Offline".into());
+        assert_eq!(version_label(&status).0, "Update failed");
+    }
 }

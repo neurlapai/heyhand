@@ -47,6 +47,7 @@ pub struct Row {
     pub status: Status,
     /// The user has it connected, whether or not the connection is up.
     pub on: bool,
+    pub paused: bool,
     /// The name the user gave it, for the field that changes it.
     pub given: String,
 }
@@ -168,6 +169,7 @@ impl Devices {
                 address: d.pairing.address(),
                 status: lock(&d.view).status.clone(),
                 on: d.session.is_some(),
+                paused: d.session.as_ref().is_some_and(|s| s.paused()),
                 given: d.name.clone().unwrap_or_default(),
             })
             .collect()
@@ -220,6 +222,12 @@ impl Devices {
             device.session = Some(Session::start(device.pairing.clone(), device.view.clone(), repaint));
             device.wanted = true;
             self.save();
+        }
+    }
+
+    pub fn set_paused(&self, id: u64, paused: bool) {
+        if let Some(session) = self.find(id).and_then(|d| d.session.as_ref()) {
+            session.set_paused(paused);
         }
     }
 
@@ -307,6 +315,8 @@ impl Devices {
             .iter()
             .map(|row| {
                 let state = match (&row.status, row.on) {
+                    (Status::RemotePaused, true) => "control paused on the remote computer".to_owned(),
+                    _ if row.paused => "agent control paused by the user".to_owned(),
                     (Status::Connected { width, height, .. }, true) => format!("connected, screen {width} x {height}"),
                     (_, true) => "connecting: not reachable right now".to_owned(),
                     (_, false) => "not connected: the user has to connect it in the Heyhand app".to_owned(),
@@ -401,6 +411,25 @@ mod tests {
         assert_eq!(list.add(renewed), first);
         assert_eq!(list.list.len(), 1);
         assert_eq!(list.list[0].pairing.token, "new");
+    }
+
+    #[test]
+    fn pausing_is_local_to_the_selected_computer() {
+        let mut list = devices("pause");
+        let a = list.add(pairing("127.0.0.1"));
+        let b = list.add(pairing("127.0.0.2"));
+        list.connect(a, || {});
+        list.connect(b, || {});
+        list.set_paused(a, true);
+        let first = list.pick(Some("127.0.0.1")).unwrap();
+        let error = first.run_tool("screenshot", &json!({})).err().unwrap();
+        assert!(error.to_string().contains("paused"));
+        assert!(list.describe().contains("paused"));
+        assert!(!list.pick(Some("127.0.0.2")).unwrap().paused());
+        list.set_paused(a, false);
+        assert!(!first.paused());
+        assert_eq!(list.wanted(), [a, b]);
+        list.stop_all();
     }
 
     #[test]
