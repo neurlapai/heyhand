@@ -5,17 +5,20 @@
 // No console window on Windows: everything is said in the app's own window.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod devices;
 mod http;
 mod session;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use devices::{Devices, Row};
 use eframe::egui;
 use heyhand_core::pairing::{parse_address, Pairing};
 use heyhand_ui::{
-    caption, card, chip, primary, text, Brand, Product, Weight, AMBER, FAINT, GREEN, ICE, INK, LINE, MUTED, RED, WELL,
+    caption, card, chip, primary, text, Brand, Product, Weight, AMBER, FAINT, GREEN, ICE, INK, LINE, MUTED, RAISED,
+    RED, TEAL, WELL,
 };
-use session::{lock, Session, SharedView, Status, View};
+use session::{lock, Status};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -34,7 +37,7 @@ const POINTER_GLIDE: f32 = 12.0;
 #[derive(Parser)]
 #[command(version, about = "Connect an AI to a remote computer and watch what it does")]
 struct Args {
-    /// Pairing link of the remote agent, to connect at startup without a code.
+    /// Pairing link of a remote agent, to add and connect at startup without a code.
     #[arg(long, env = "HEYHAND_REMOTE", hide_env_values = true)]
     connect: Option<String>,
 
@@ -42,7 +45,7 @@ struct Args {
     #[arg(long, default_value_t = 7891)]
     mcp_port: u16,
 
-    /// Where the MCP secret and the last remote are kept.
+    /// Where the MCP secret and the remote computers are kept.
     #[arg(long, env = "HEYHAND_APP_CONFIG")]
     config_dir: Option<PathBuf>,
 }
@@ -83,17 +86,18 @@ fn run() -> Result<()> {
     };
     std::fs::create_dir_all(&config_dir).with_context(|| format!("cannot create {}", config_dir.display()))?;
 
+    let mut devices = Devices::load(&config_dir.join("devices.json"), &config_dir.join("remote"));
+    let given = args.connect.as_deref().map(Pairing::parse).transpose()?.map(|pairing| devices.add(pairing));
+    // What was connected when the app closed is connected again, and so is the one asked for.
+    let mut to_connect = devices.wanted();
+    to_connect.extend(given.filter(|id| !to_connect.contains(id)));
+    let selected = given.or_else(|| to_connect.first().copied()).or_else(|| devices.first());
+    let devices = Arc::new(Mutex::new(devices));
+
     // The MCP URL stays the same across restarts, so the AI is set up once.
     let token = mcp_token(&config_dir.join("mcp-token"))?;
-    let target: http::Target = Arc::new(Mutex::new(None));
-    let mcp_url = http::start(args.mcp_port, &token, target.clone())?;
+    let mcp_url = http::start(args.mcp_port, &token, devices.clone())?;
 
-    let remote_file = config_dir.join("remote");
-    let remembered = std::fs::read_to_string(&remote_file).ok().and_then(|url| Pairing::parse(&url).ok());
-    let given = args.connect.as_deref().map(Pairing::parse).transpose()?;
-    let saved = given.clone().or(remembered);
-    let address = saved.as_ref().map(Pairing::address).unwrap_or_default();
-    let connect_at_start = given.is_some();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Heyhand")
         .with_app_id("heyhand")
@@ -109,65 +113,71 @@ fn run() -> Result<()> {
         Box::new(move |cc| {
             Ok(Box::new(App {
                 brand: Brand::install(&cc.egui_ctx),
-                address,
+                devices,
+                to_connect,
+                selected,
+                adding: false,
+                address: String::new(),
                 code: String::new(),
-                saved,
                 pairing: None,
-                connect_at_start,
-                remote_file,
                 mcp_url,
-                target,
-                session: None,
-                view: Arc::new(Mutex::new(View::new())),
+                renaming: None,
                 error: None,
                 copied: None,
                 texture: None,
-                shown_seq: 0,
+                shown: None,
                 ring: None,
+                started: Instant::now(),
             }))
         }),
     )
     .map_err(|e| anyhow::anyhow!("cannot open the window: {e}"))
 }
 
+/// How tall the list of computers gets before it scrolls: two of them and the edge of a third.
+const DEVICES_HEIGHT: f32 = 196.0;
+
 struct App {
     brand: Brand,
-    /// The remote computer's address, in its text field.
+    /// The remote computers, shared with the MCP server.
+    devices: devices::Shared,
+    /// Those to connect as soon as the window is up.
+    to_connect: Vec<u64>,
+    /// The device whose screen the mirror shows.
+    selected: Option<u64>,
+    /// Whether the fields for adding a computer are open. With no computer yet they always are.
+    adding: bool,
+    /// The address of a computer to add, in its text field.
     address: String,
-    /// The code the agent shows, in its text field. Needed the first time only.
+    /// The code the agent shows, or its password, in its text field.
     code: String,
-    /// The last remote computer paired with, which needs no code again.
-    saved: Option<Pairing>,
-    /// A pairing with a code that is under way.
+    /// A pairing that is under way.
     pairing: Option<Receiver<Result<Pairing, String>>>,
-    connect_at_start: bool,
-    remote_file: PathBuf,
     mcp_url: String,
-    target: http::Target,
-    session: Option<Arc<Session>>,
-    view: SharedView,
+    /// The device being renamed, and the name as typed so far.
+    renaming: Option<(u64, String)>,
     /// Why the last Connect did not start.
     error: Option<String>,
     /// Which of the copy buttons was last pressed, and when.
     copied: Option<(&'static str, Instant)>,
     texture: Option<egui::TextureHandle>,
-    shown_seq: u64,
+    /// The device and the frame the texture shows.
+    shown: Option<(u64, u64)>,
     /// Where the pointer is drawn, as a fraction of the display.
     ring: Option<(f32, f32)>,
+    started: Instant,
 }
 
 impl App {
-    fn connect(&mut self, ctx: &egui::Context) {
-        self.disconnect();
+    /// Adds the computer in the fields, pairing with it first if it is new.
+    fn add(&mut self, ctx: &egui::Context) {
+        self.pairing = None;
         self.error = None;
         let typed = self.address.trim().to_owned();
         // A whole pairing link works in place of an address and a code.
         if typed.starts_with("heyhand://") {
             match Pairing::parse(&typed) {
-                Ok(pairing) => {
-                    self.address = pairing.address();
-                    self.start(pairing, ctx);
-                }
+                Ok(pairing) => self.added(pairing, ctx),
                 Err(error) => self.error = Some(format!("{error:#}")),
             }
             return;
@@ -180,8 +190,14 @@ impl App {
             }
         };
         if heyhand_core::code::normalize(&self.code).is_empty() {
-            match self.saved.clone().filter(|saved| saved.host == host && saved.port == port) {
-                Some(pairing) => self.start(pairing, ctx),
+            // Known already: it needs no code again.
+            let known = lock(&self.devices).at(&host, port);
+            match known {
+                Some(id) => {
+                    self.connect(id, ctx);
+                    self.address.clear();
+                    self.adding = false;
+                }
                 None => {
                     self.error =
                         Some("Enter the code shown in the agent's window on that computer, or its password".into())
@@ -200,88 +216,183 @@ impl App {
         self.pairing = Some(receiver);
     }
 
-    /// Connects with a pairing, and remembers it for next time.
-    fn start(&mut self, pairing: Pairing, ctx: &egui::Context) {
-        // The link holds the token, so the file is for this user only.
-        let _ = write_private(&self.remote_file, pairing.to_url().as_bytes());
-        self.saved = Some(pairing.clone());
-        let ctx = ctx.clone();
-        let session = Session::start(pairing, self.view.clone(), move || ctx.request_repaint());
-        *lock(&self.target) = Some(session.clone());
-        self.session = Some(session);
-    }
-
     /// Takes the result of a pairing that has finished.
     fn finish_pairing(&mut self, ctx: &egui::Context) {
         let Some(result) = self.pairing.as_ref().and_then(|receiver| receiver.try_recv().ok()) else { return };
         self.pairing = None;
         match result {
-            Ok(pairing) => {
-                self.code.clear();
-                self.start(pairing, ctx);
-            }
+            Ok(pairing) => self.added(pairing, ctx),
             Err(error) => self.error = Some(error),
         }
     }
 
-    fn disconnect(&mut self) {
-        self.pairing = None;
-        *lock(&self.target) = None;
-        if let Some(session) = self.session.take() {
-            session.stop();
-        }
-        self.texture = None;
-        self.shown_seq = 0;
-        self.ring = None;
+    /// Keeps a computer that was just paired with, connects it and shows it.
+    fn added(&mut self, pairing: Pairing, ctx: &egui::Context) {
+        let id = lock(&self.devices).add(pairing);
+        self.address.clear();
+        self.code.clear();
+        self.adding = false;
+        self.connect(id, ctx);
     }
 
-    /// The state of the connection, in a colour and a few words.
-    fn state(&self) -> (egui::Color32, String) {
-        let status = lock(&self.view).status.clone();
-        match (&self.error, status) {
-            (Some(error), _) => (RED, error.clone()),
-            _ if self.pairing.is_some() => (AMBER, "Pairing…".to_owned()),
-            (_, Status::Disconnected) => (FAINT, "Not connected".to_owned()),
-            (_, Status::Connecting) => (AMBER, "Connecting…".to_owned()),
-            (_, Status::Connected { host, width, height }) => {
-                (GREEN, format!("Connected to {host} · {width} × {height}"))
-            }
-            (_, Status::Retrying(error)) => (RED, format!("{error} · retrying…")),
+    fn connect(&mut self, id: u64, ctx: &egui::Context) {
+        let ctx = ctx.clone();
+        lock(&self.devices).connect(id, move || ctx.request_repaint());
+        self.select(id);
+    }
+
+    /// Shows a device's screen in the mirror.
+    fn select(&mut self, id: u64) {
+        if self.selected != Some(id) {
+            self.selected = Some(id);
+            (self.texture, self.shown, self.ring) = (None, None, None);
+        }
+    }
+
+    /// The state of one device, in a colour and a few words.
+    fn state(row: &Row) -> (egui::Color32, String) {
+        match (&row.status, row.on) {
+            (_, false) => (FAINT, format!("{} · not connected", row.address)),
+            (Status::Connected { width, height, .. }, _) => (GREEN, format!("{} · {width} × {height}", row.address)),
+            (Status::Retrying(error), _) => (RED, format!("{error} · retrying…")),
+            (Status::Disconnected | Status::Connecting, _) => (AMBER, format!("{} · connecting…", row.address)),
+        }
+    }
+
+    /// One device in the list: its name and state, and what can be done with it.
+    fn device(&mut self, ui: &mut egui::Ui, row: &Row) {
+        let selected = self.selected == Some(row.id);
+        let (color, words) = Self::state(row);
+        let frame = egui::Frame::new()
+            .fill(if selected { RAISED } else { WELL })
+            .stroke(egui::Stroke::new(1.0, if selected { TEAL } else { LINE }))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(10, 7));
+        // A click on its name or its state shows its screen.
+        let mut chosen = false;
+        let mut pick = |ui: &mut egui::Ui, label: egui::Label| {
+            let shown = ui.add(label.truncate().selectable(false).sense(egui::Sense::click()));
+            chosen |= shown.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+        };
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button("···", |ui| {
+                        if ui.button("Rename").clicked() {
+                            self.renaming = Some((row.id, row.given.clone()));
+                            ui.close();
+                        }
+                        if ui.button("Forget this computer").clicked() {
+                            lock(&self.devices).remove(row.id);
+                            ui.close();
+                        }
+                    });
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        heyhand_ui::dot(ui, color, 4.0);
+                        match &mut self.renaming {
+                            Some((id, name)) if *id == row.id => {
+                                let field = egui::TextEdit::singleline(name)
+                                    .hint_text(egui::RichText::new("A name of your own").color(FAINT))
+                                    .desired_width(f32::INFINITY);
+                                let field = ui.add(field);
+                                if !field.has_focus() && !field.lost_focus() {
+                                    field.request_focus();
+                                }
+                                if field.lost_focus() {
+                                    // Enter or a click elsewhere keeps the name; Escape drops it.
+                                    if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                        lock(&self.devices).rename(row.id, name);
+                                    }
+                                    self.renaming = None;
+                                }
+                            }
+                            _ => {
+                                pick(ui, egui::Label::new(text(&row.label, Weight::Bold, 14.0)));
+                            }
+                        }
+                    });
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if row.on {
+                        if ui.small_button("Disconnect").clicked() {
+                            lock(&self.devices).disconnect(row.id);
+                        }
+                    } else if ui.add(egui::Button::new(egui::RichText::new("Connect").color(ICE)).small()).clicked() {
+                        self.connect(row.id, ui.ctx());
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        pick(ui, egui::Label::new(egui::RichText::new(words).size(12.0).color(MUTED)));
+                    });
+                });
+            });
+        });
+        if chosen {
+            self.select(row.id);
         }
     }
 
     fn remote(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
-            ui.label(text("Remote computer", Weight::Bold, 16.0));
-            let busy = self.session.is_some() || self.pairing.is_some();
+            ui.label(text("Remote computers", Weight::Bold, 16.0));
+            let rows = lock(&self.devices).rows();
+            // A long list scrolls by itself, so what is under it stays in reach.
+            egui::ScrollArea::vertical().id_salt("devices").max_height(DEVICES_HEIGHT).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for row in &rows {
+                    self.device(ui, row);
+                }
+            });
+            let busy = self.pairing.is_some();
+            if !rows.is_empty() {
+                if !self.adding {
+                    if ui.add_sized([ui.available_width(), 34.0], egui::Button::new("Add a computer")).clicked() {
+                        self.adding = true;
+                    }
+                    return;
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    caption(ui, "ADD A COMPUTER");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !busy && ui.small_button("Close").clicked() {
+                            (self.adding, self.error) = (false, None);
+                        }
+                    });
+                });
+            }
             fn field<'a>(value: &'a mut String, hint: &str) -> egui::TextEdit<'a> {
                 egui::TextEdit::singleline(value)
                     .hint_text(egui::RichText::new(hint).color(FAINT))
                     .margin(egui::Margin::symmetric(10, 8))
                     .desired_width(f32::INFINITY)
             }
-            caption(ui, "ADDRESS");
-            let address = ui.add_enabled(!busy, field(&mut self.address, "Shown in the agent's window"));
-            caption(ui, "CODE OR PASSWORD");
-            let paired = self.saved.as_ref().is_some_and(|saved| saved.address() == self.address.trim());
-            let hint = if paired { "Not needed again" } else { "The agent's 8-digit code, or its password" };
+            let address = ui.add_enabled(!busy, field(&mut self.address, "Address, shown in the agent's window"));
             // A code is used up at once and may be read; a password is covered.
             let covered = self.code.chars().any(|c| !c.is_ascii_digit() && !c.is_whitespace() && c != '-');
+            let hint = "The agent's 8-digit code, or its password";
             let code = ui.add_enabled(!busy, field(&mut self.code, hint).password(covered));
             let entered = (address.lost_focus() || code.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.add_space(4.0);
             let wide = [ui.available_width(), 38.0];
             if busy {
-                let label = if self.session.is_some() { "Disconnect" } else { "Cancel" };
-                if ui.add_sized(wide, egui::Button::new(label)).clicked() {
-                    self.disconnect();
+                if ui.add_sized(wide, egui::Button::new("Cancel")).clicked() {
+                    self.pairing = None;
                 }
             } else if ui.add_sized(wide, primary("Connect")).clicked() || entered {
-                self.connect(ui.ctx());
+                self.add(ui.ctx());
             }
-            ui.add_space(2.0);
-            let (color, words) = self.state();
-            chip(ui, color, &words);
+            if let Some(error) = &self.error {
+                ui.add_space(2.0);
+                chip(ui, RED, error);
+            } else if busy {
+                ui.add_space(2.0);
+                chip(ui, AMBER, "Pairing…");
+            }
         });
     }
 
@@ -328,8 +439,20 @@ impl App {
     fn activity(&self, ui: &mut egui::Ui, bottom: f32) {
         card(ui, |ui| {
             caption(ui, "WHAT THE AI IS DOING");
-            let view = lock(&self.view);
-            if view.log.is_empty() {
+            // Every device's lines in the order they happened, each with its
+            // device's name once there is more than one device.
+            let rows = lock(&self.devices).rows();
+            let mut lines: Vec<(Instant, String, bool)> = Vec::new();
+            for row in &rows {
+                let Some(view) = lock(&self.devices).view(row.id) else { continue };
+                for line in &lock(&view).log {
+                    let words =
+                        if rows.len() > 1 { format!("{}: {}", row.label, line.text) } else { line.text.clone() };
+                    lines.push((line.at, words, line.failed));
+                }
+            }
+            lines.sort_by_key(|(at, ..)| *at);
+            if lines.is_empty() {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new("Nothing yet. Ask your AI to use the remote computer.")
@@ -342,10 +465,10 @@ impl App {
             let height = heyhand_ui::log_height(ui, bottom);
             egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink(false).max_height(height).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
-                for line in &view.log {
-                    let seconds = line.at.duration_since(view.started).as_secs();
+                for (at, words, failed) in &lines {
+                    let seconds = at.saturating_duration_since(self.started).as_secs();
                     let stamp = format!("{:02}:{:02}", seconds / 60, seconds % 60);
-                    heyhand_ui::log_line(ui, &stamp, &line.text, line.failed);
+                    heyhand_ui::log_line(ui, &stamp, words, *failed);
                 }
             });
         });
@@ -372,14 +495,13 @@ impl App {
     }
 
     /// What the mirror's place shows before there is a screen to show.
-    fn empty(&self, ui: &mut egui::Ui) {
-        let waiting = self.session.is_some();
+    fn empty(&self, ui: &mut egui::Ui, waiting: Option<&str>) {
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() - 230.0).max(0.0) / 2.0);
-            self.brand.symbol(ui, 84.0, egui::Color32::from_white_alpha(if waiting { 255 } else { 110 }));
+            self.brand.symbol(ui, 84.0, egui::Color32::from_white_alpha(if waiting.is_some() { 255 } else { 110 }));
             ui.add_space(14.0);
-            if waiting {
-                ui.label(text("Waiting for the remote screen…", Weight::Bold, 20.0));
+            if let Some(name) = waiting {
+                ui.label(text(format!("Waiting for the screen of {name}…"), Weight::Bold, 20.0));
             } else {
                 ui.label(text("No computer connected", Weight::Bold, 20.0));
                 ui.add_space(2.0);
@@ -390,20 +512,40 @@ impl App {
     }
 
     fn mirror(&mut self, ui: &mut egui::Ui) {
+        // The device chosen, if it is still there; else one that is connected.
+        let rows = lock(&self.devices).rows();
+        let row = match rows.iter().find(|row| Some(row.id) == self.selected) {
+            Some(row) => Some(row),
+            None => rows.iter().find(|row| row.on).or(rows.first()),
+        };
+        let Some(row) = row else {
+            (self.selected, self.texture, self.shown, self.ring) = (None, None, None, None);
+            self.empty(ui, None);
+            return;
+        };
+        self.select(row.id);
+        let Some(view) = lock(&self.devices).view(row.id) else { return };
         let (pointer, click) = {
-            let view = lock(&self.view);
-            if let Some(frame) = view.frame.as_ref().filter(|f| f.seq != self.shown_seq) {
-                let image = egui::ColorImage::from_rgb([frame.width, frame.height], &frame.rgb);
-                match &mut self.texture {
-                    Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
-                    None => self.texture = Some(ui.ctx().load_texture("mirror", image, egui::TextureOptions::LINEAR)),
+            let view = lock(&view);
+            match view.frame.as_ref() {
+                Some(frame) if self.shown != Some((row.id, frame.seq)) => {
+                    let image = egui::ColorImage::from_rgb([frame.width, frame.height], &frame.rgb);
+                    match &mut self.texture {
+                        Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                        None => {
+                            self.texture = Some(ui.ctx().load_texture("mirror", image, egui::TextureOptions::LINEAR))
+                        }
+                    }
+                    self.shown = Some((row.id, frame.seq));
                 }
-                self.shown_seq = frame.seq;
+                Some(_) => {}
+                // Disconnected: nothing of its screen is left to show.
+                None => (self.texture, self.shown, self.ring) = (None, None, None),
             }
             (view.frame.as_ref().and_then(|f| f.pointer), view.click)
         };
         let Some(texture) = &self.texture else {
-            self.empty(ui);
+            self.empty(ui, row.on.then_some(row.label.as_str()));
             return;
         };
 
@@ -452,10 +594,12 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if std::mem::take(&mut self.connect_at_start) {
-            self.connect(ui.ctx());
+        for id in std::mem::take(&mut self.to_connect) {
+            let ctx = ui.ctx().clone();
+            lock(&self.devices).connect(id, move || ctx.request_repaint());
         }
         self.finish_pairing(ui.ctx());
+        lock(&self.devices).learn_names();
         let side = egui::Frame::new().fill(INK).inner_margin(egui::Margin { left: 18, right: 14, top: 18, bottom: 14 });
         egui::Panel::left("side")
             .frame(side)
@@ -471,7 +615,7 @@ impl eframe::App for App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        self.disconnect();
+        lock(&self.devices).stop_all();
     }
 }
 

@@ -145,6 +145,9 @@ pub enum Response {
         width: u32,
         height: u32,
         backend: String,
+        /// What the remote computer calls itself. Empty from an agent that does not say.
+        #[serde(default)]
+        name: String,
     },
     /// The image bytes follow in the next frame. `pointer` is where the mouse
     /// pointer was at capture, in display pixels.

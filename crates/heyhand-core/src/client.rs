@@ -20,6 +20,8 @@ pub struct HostInfo {
     pub width: u32,
     pub height: u32,
     pub backend: String,
+    /// What the remote computer calls itself, if its agent says.
+    pub name: String,
 }
 
 pub struct Screenshot {
@@ -111,11 +113,11 @@ impl Connection {
         let hello = Request::Hello { version: PROTOCOL_VERSION, token: pairing.token.clone() };
         write_json(&mut stream, &hello).context("TLS handshake with the host failed")?;
         let info = match read_json(&mut stream, MAX_RESPONSE_FRAME)? {
-            Response::Hello { version, width, height, backend } => {
+            Response::Hello { version, width, height, backend, name } => {
                 if version != PROTOCOL_VERSION {
                     bail!("the host speaks protocol {version}, this client {PROTOCOL_VERSION}");
                 }
-                HostInfo { width, height, backend }
+                HostInfo { width, height, backend, name }
             }
             Response::Error { message } => bail!("the host refused the connection: {message}"),
             other => bail!("unexpected answer to hello: {other:?}"),
