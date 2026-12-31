@@ -155,16 +155,31 @@ link changes, and each computer needs the code again. The close button only
 minimizes the window, since whoever controls the computer can reach it too;
 **Quit agent** stops the agent.
 
-While the computer is controlled, the Windows agent marks its screen for
-whoever sits at it: a glow moves around the edges of the screen, and a coloured
-pointer follows the controller's pointer and ripples when it presses a button.
-Both go when the controller disconnects or control is paused. Clicks pass
-through them, and they are left out of screen captures, so the AI and the
-app's mirror see the screen without them. This needs Windows 10 version 2004
-or later; on older versions the agent window says that it cannot show them.
-They cover the primary monitor, and cannot appear over the lock screen, the
-UAC prompt or a full-screen game. The console agent and the Linux agent do not
-have them.
+While the computer is controlled, the agent marks its screen for whoever sits
+at it: a glow moves around the edges of the screen, and a coloured pointer
+follows the controller's pointer and ripples when it presses a button. Both go
+when the controller disconnects or control is paused. When control begins, the
+agent's window minimizes and a message at the top of the screen says that the
+computer is being controlled and from which address; after a few seconds it
+shrinks to a pill that stays, with a **Pause** button (**Resume** while
+paused). Pressing the rest of it brings the agent's window back. Clicks pass
+through all of these, and the AI sees the screen without them. Only the mouse
+of the person at the computer can press the message: the controller's clicks go
+to whatever is beneath it. They cover the main screen. The console agent does
+not have them.
+
+How each system does it:
+
+| | Kept out of what the AI sees | Telling a real mouse from the controller's |
+|---|---|---|
+| Windows 10 version 2004 or later | The system leaves these windows out of every capture, the app's mirror included. | The system marks injected mouse events. A real press on the message is kept from the window beneath. |
+| macOS | The same. | Events a program posts name that program, and the agent marks its own. A real press is kept from the window beneath. |
+| Linux, X11 with a compositor | X11 cannot leave a window out of a capture. The indicator leaves the screen for the moment of each screenshot the AI takes, which shows as a brief blink; the app's mirror shows it. | Raw input events name their device, and the controller's come from the X server's test device. X11 cannot keep a click from the window beneath, so a press on the message reaches that window too. |
+
+Where none of this can be had (Windows before version 2004, an X11 desktop
+without a compositor) nothing is drawn on the screen and the agent's window
+stays in view to say that the computer is controlled. On Windows they cannot
+appear over the lock screen, the UAC prompt or a full-screen game.
 
 On Windows it is a single file with nothing to install. The file is not
 signed, so SmartScreen may warn on first run (**More info**, **Run anyway**),

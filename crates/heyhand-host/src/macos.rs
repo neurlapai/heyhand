@@ -230,6 +230,7 @@ impl MacOs {
             .map_err(|()| anyhow!("macOS refused to make a mouse event"))?;
         event.set_flags(self.flags);
         event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, self.click);
+        event.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, crate::POSTED_MARK);
         event.post(CGEventTapLocation::HID);
         sleep(EVENT_GAP);
         Ok(())

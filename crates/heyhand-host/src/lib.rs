@@ -143,7 +143,15 @@ struct Shared {
     code: Mutex<CodeState>,
     /// Held for the length of one attempt to pair.
     pair_gate: Mutex<()>,
+    /// Called before and after a capture that must show the screen plain.
+    around_capture: Mutex<Option<Arc<AroundCapture>>>,
 }
+
+type AroundCapture = dyn Fn(bool) + Send + Sync;
+
+/// Written on the mouse events the agent posts on macOS, so that whoever
+/// watches the mouse can tell them from a person's.
+pub const POSTED_MARK: i64 = 0x4845_5948;
 
 /// The pairing code on show, and the wrong guesses made at it.
 struct CodeState {
@@ -269,6 +277,7 @@ impl Server {
             fingerprint: pairing.fingerprint,
             code: Mutex::new(CodeState { code: code::generate()?, wrong: 0, locks: 0, locked_until: None }),
             pair_gate: Mutex::new(()),
+            around_capture: Mutex::new(None),
         });
         let for_listener = shared.clone();
         std::thread::spawn(move || {
@@ -286,6 +295,13 @@ impl Server {
             }
         });
         Ok(Self { pairing, host, listen: config.listen, width, height, backend: Desktop::NAME, shared })
+    }
+
+    /// Has `around` called with `true` before and `false` after each screen
+    /// capture that a controller asks to be plain: whatever this program
+    /// itself shows on the screen should be gone in between.
+    pub fn around_plain_captures(&self, around: impl Fn(bool) + Send + Sync + 'static) {
+        *self.shared.around_capture.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(around));
     }
 
     /// While paused, every request is refused and nothing stays pressed.
@@ -503,11 +519,18 @@ fn run(shared: &Shared, request: Request) -> Result<(Response, Option<Vec<u8>>)>
             }
             Ok((Response::Ok, None))
         }
-        request => execute(&mut lock(desktop), request),
+        request => {
+            let around = shared.around_capture.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            execute(&mut lock(desktop), request, around.as_deref())
+        }
     }
 }
 
-fn execute(x: &mut Desktop, request: Request) -> Result<(Response, Option<Vec<u8>>)> {
+fn execute(
+    x: &mut Desktop,
+    request: Request,
+    around_capture: Option<&AroundCapture>,
+) -> Result<(Response, Option<Vec<u8>>)> {
     let size = x.size()?;
     let on_screen = |p: [i32; 2]| -> Result<[i32; 2]> {
         if p[0] < 0 || p[1] < 0 || p[0] >= size.0 as i32 || p[1] >= size.1 as i32 {
@@ -518,13 +541,21 @@ fn execute(x: &mut Desktop, request: Request) -> Result<(Response, Option<Vec<u8
     let ok = (Response::Ok, None);
     Ok(match request {
         Request::Hello { .. } | Request::Pair { .. } | Request::PairConfirm { .. } => bail!("already connected"),
-        Request::Screenshot { region, max_width, max_height, cursor, format } => {
+        Request::Screenshot { region, max_width, max_height, cursor, format, plain } => {
             let [x0, y0, x1, y1] = region.unwrap_or([0, 0, size.0 as i32, size.1 as i32]);
             if x0 < 0 || y0 < 0 || x1 > size.0 as i32 || y1 > size.1 as i32 || x0 >= x1 || y0 >= y1 {
                 bail!("region [{x0}, {y0}, {x1}, {y1}] is not inside the {}x{} display", size.0, size.1);
             }
             let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
-            let mut image = x.capture(x0, y0, w, h, cursor)?;
+            let around = around_capture.filter(|_| plain);
+            if let Some(around) = around {
+                around(true);
+            }
+            let captured = x.capture(x0, y0, w, h, cursor);
+            if let Some(around) = around {
+                around(false);
+            }
+            let mut image = captured?;
             let (tw, th) = fit(w, h, max_width.unwrap_or(w), max_height.unwrap_or(h));
             if (tw, th) != (w, h) {
                 image = imageops::resize(&image, tw, th, imageops::FilterType::Triangle);

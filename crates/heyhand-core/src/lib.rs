@@ -74,6 +74,12 @@ pub enum Request {
         cursor: bool,
         #[serde(default)]
         format: ImageFormat,
+        /// The picture is for the controlling program to work from, not to
+        /// show a person: where the remote system cannot leave its on-screen
+        /// indicator out of a capture by itself, it takes it off the screen
+        /// for this one.
+        #[serde(default)]
+        plain: bool,
     },
     CursorPosition,
     MouseMove {

@@ -122,7 +122,7 @@ impl X11 {
             _ => (2, 1, 0),
         };
         let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-        for px in reply.data.chunks_exact(4).take((w * h) as usize) {
+        for px in reply.data.as_chunks::<4>().0.iter().take((w * h) as usize) {
             rgb.extend_from_slice(&[px[r], px[g], px[b]]);
         }
         let mut image = RgbImage::from_raw(w, h, rgb).ok_or_else(|| anyhow!("bad capture size"))?;

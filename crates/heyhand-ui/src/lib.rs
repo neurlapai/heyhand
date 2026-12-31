@@ -37,10 +37,20 @@ pub const RED: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
 const RADIUS: u8 = 8;
 const CARD_RADIUS: u8 = 14;
 
-static JAKARTA: &[u8] = include_bytes!("../../../assets/fonts/PlusJakartaSans.ttf");
-static SYMBOL: &[u8] = include_bytes!("../../../assets/brand/symbol.png");
+/// The brand typeface, with every weight in the one file.
+pub static JAKARTA: &[u8] = include_bytes!("../../../assets/fonts/PlusJakartaSans.ttf");
+/// The symbol as a PNG, for what is drawn outside a window.
+pub static SYMBOL: &[u8] = include_bytes!("../../../assets/brand/symbol.png");
+// macOS draws an icon as it is given, and its own icons leave a margin around
+// the tile: without one ours would stand larger in the Dock than the rest.
+#[cfg(not(target_os = "macos"))]
 static APP_ICON: &[u8] = include_bytes!("../../../assets/brand/app-icon.png");
+#[cfg(not(target_os = "macos"))]
 static AGENT_ICON: &[u8] = include_bytes!("../../../assets/brand/agent-icon.png");
+#[cfg(target_os = "macos")]
+static APP_ICON: &[u8] = include_bytes!("../../../assets/brand/app-icon-mac.png");
+#[cfg(target_os = "macos")]
+static AGENT_ICON: &[u8] = include_bytes!("../../../assets/brand/agent-icon-mac.png");
 
 /// The weights of the typeface in use. The kit sets the logo in 800.
 #[derive(Clone, Copy)]

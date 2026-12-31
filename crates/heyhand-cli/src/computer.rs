@@ -75,7 +75,8 @@ impl Computer {
         match member {
             "screenshot" => {
                 // The host fits the display into the same square, so it arrives at `self.shot`.
-                let shot = self.conn.screenshot(None, Some((self.max_edge, self.max_edge)), true, ImageFormat::Png)?;
+                let shot =
+                    self.conn.screenshot(None, Some((self.max_edge, self.max_edge)), true, ImageFormat::Png, true)?;
                 self.shot = (shot.width, shot.height);
                 Ok(Output::Png(shot.data))
             }
@@ -88,7 +89,7 @@ impl Computer {
                 // The bottom-right corner is exclusive, so it may sit on the edge.
                 let [x1, y1] = self.to_display([r[2] - 1, r[3] - 1])?;
                 let region = [x0, y0, (x1 + 1).max(x0 + 1), (y1 + 1).max(y0 + 1)];
-                let shot = self.conn.screenshot(Some(region), Some(self.shot), true, ImageFormat::Png)?;
+                let shot = self.conn.screenshot(Some(region), Some(self.shot), true, ImageFormat::Png, true)?;
                 Ok(Output::Png(shot.data))
             }
             "left_click" | "right_click" | "middle_click" | "double_click" | "triple_click" => {
