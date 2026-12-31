@@ -5,6 +5,7 @@
 // No console window on Windows: everything is said in the app's own window.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod connect_ai;
 mod devices;
 mod http;
 mod session;
@@ -15,7 +16,8 @@ use devices::{Devices, Row};
 use eframe::egui;
 use heyhand_core::pairing::{parse_address, Pairing};
 use heyhand_ui::{
-    caption, primary, text, Brand, Icon, Product, Weight, AMBER, CYAN, FAINT, GREEN, ICE, MUTED, RED, SELECTED, TEXT,
+    caption, dialog, dialog_actions, popup, text, Brand, Icon, Product, RowStyle, Weight, AMBER, CYAN, FAINT, GREEN,
+    ICE, MUTED, RED, SELECTED, TEXT,
 };
 use session::{lock, Status};
 use std::path::{Path, PathBuf};
@@ -25,7 +27,6 @@ use std::time::{Duration, Instant};
 
 /// Drawn under the ripple, so it shows on a screen of any colour.
 const OUTLINE: egui::Color32 = egui::Color32::from_rgba_premultiplied(3, 12, 17, 200);
-const COPIED_NOTE: Duration = Duration::from_secs(2);
 const SIDE_WIDTH: f32 = 296.0;
 const CLICK_FADE: Duration = Duration::from_millis(700);
 /// How large the remote pointer is drawn, in points.
@@ -128,8 +129,9 @@ fn run() -> Result<()> {
                 pairing: None,
                 mcp_url,
                 renaming: None,
+                forgetting: None,
                 error: None,
-                copied: None,
+                connect_ai: Default::default(),
                 texture: None,
                 shown: None,
                 ring: None,
@@ -166,10 +168,10 @@ struct App {
     mcp_url: String,
     /// The device being renamed, and the name as typed so far.
     renaming: Option<(u64, String)>,
+    forgetting: Option<(u64, String)>,
     /// Why the last Connect did not start.
     error: Option<String>,
-    /// Which of the copy buttons was last pressed, and when.
-    copied: Option<(&'static str, Instant)>,
+    connect_ai: connect_ai::ConnectAi,
     texture: Option<egui::TextureHandle>,
     /// The device and the frame the texture shows.
     shown: Option<(u64, u64)>,
@@ -272,10 +274,13 @@ impl App {
 
     fn device_menu(&mut self, ui: &mut egui::Ui, row: &Row) {
         let button = self.brand.tool(ui, Icon::More, "Computer options");
-        egui::Popup::menu(&button).show(|ui| {
-            ui.set_max_width(260.);
-            ui.label(egui::RichText::new(&row.address).color(MUTED).size(12.));
-            if ui.button(if row.on { "Disconnect" } else { "Connect" }).clicked() {
+        popup(&button, egui::RectAlign::BOTTOM_END, 234., |ui| {
+            egui::Frame::new().inner_margin(egui::Margin::symmetric(9, 6)).show(ui, |ui| {
+                ui.add(egui::Label::new(text(&row.label, Weight::Bold, 15.)).truncate());
+                ui.add(egui::Label::new(text(&row.address, Weight::Medium, 12.).color(FAINT)).truncate());
+            });
+            let (icon, label) = if row.on { (Icon::Unplug, "Disconnect") } else { (Icon::Link, "Connect") };
+            if self.brand.menu_row(ui, icon, label, RowStyle::Action).clicked() {
                 if row.on {
                     lock(&self.devices).disconnect(row.id);
                 } else {
@@ -283,16 +288,32 @@ impl App {
                 }
                 ui.close();
             }
-            if ui.button("Rename").clicked() {
+            if self.brand.menu_row(ui, Icon::Edit, "Rename", RowStyle::Action).clicked() {
                 self.renaming = Some((row.id, row.given.clone()));
                 self.sidebar = true;
                 ui.close();
             }
-            if ui.button("Forget this computer").clicked() {
-                lock(&self.devices).remove(row.id);
+            if self.brand.menu_row(ui, Icon::Trash, "Forget computer", RowStyle::Danger).clicked() {
+                self.forgetting = Some((row.id, row.label.clone()));
                 ui.close();
             }
         });
+    }
+
+    fn forget_dialog(&mut self, ctx: &egui::Context) {
+        let Some((id, name)) = &self.forgetting else { return };
+        let closed = dialog(ctx, "forget-computer", 320., |ui| {
+            self.brand.dialog_title(ui, "Forget computer?");
+            ui.add(egui::Label::new(text(name, Weight::SemiBold, 15.)).truncate());
+            ui.label("This ends the session and removes the saved connection. You’ll need to pair again to reconnect.");
+            if dialog_actions(ui, "Forget", true) {
+                lock(&self.devices).remove(*id);
+                ui.close();
+            }
+        });
+        if closed {
+            self.forgetting = None;
+        }
     }
 
     fn device(&mut self, ui: &mut egui::Ui, row: &Row) {
@@ -386,10 +407,8 @@ impl App {
         if !self.adding {
             return;
         }
-        let modal = egui::Modal::new(egui::Id::unique("add-computer")).frame(heyhand_ui::dialog()).show(ctx, |ui| {
-            ui.set_width(355.);
-            ui.spacing_mut().item_spacing.y = 12.;
-            ui.label(text("Add a computer", Weight::Bold, 21.));
+        let closed = dialog(ctx, "add-computer", 350., |ui| {
+            self.brand.dialog_title(ui, "Add a computer");
             ui.label(egui::RichText::new("Enter the details from Heyhand Agent on your other computer.").color(MUTED));
             let busy = self.pairing.is_some();
             fn field<'a>(value: &'a mut String, hint: &str) -> egui::TextEdit<'a> {
@@ -410,62 +429,25 @@ impl App {
             if let Some(error) = &self.error {
                 ui.colored_label(RED, error);
             }
-            ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
-                    ui.close();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !busy && (ui.add(primary("Connect")).clicked() || entered) {
-                        self.add(ui.ctx());
+            if busy {
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        ui.close();
                     }
-                    if busy {
-                        ui.spinner();
-                        ui.label("Pairing…");
-                    }
+                    ui.spinner();
+                    ui.label("Pairing…");
                 });
-            });
+            } else if dialog_actions(ui, "Connect", false) || entered {
+                self.add(ui.ctx());
+            }
         });
-        if modal.should_close() {
+        if closed {
             self.pairing = None;
             self.adding = false;
             self.error = None;
             self.code.clear();
             self.address.clear();
         }
-    }
-
-    fn mcp(&mut self, ui: &mut egui::Ui) {
-        let button = egui::Button::image_and_text(
-            self.brand.glyph(Icon::Cable, 20., CYAN),
-            text("Connect your AI", Weight::SemiBold, 14.),
-        )
-        .frame_when_inactive(false);
-        let response = ui.add_sized([ui.available_width(), 42.], button);
-        egui::Popup::from_toggle_button_response(&response)
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                ui.set_width(268.);
-                ui.spacing_mut().item_spacing.y = 10.;
-                ui.label(text("Connect via MCP", Weight::Bold, 16.));
-                ui.label(
-                    egui::RichText::new("Add this URL to your AI’s MCP settings. Keep it private.")
-                        .size(13.)
-                        .color(MUTED),
-                );
-                let command = format!("claude mcp add --transport http heyhand {}", self.mcp_url);
-                for (name, value) in [("Copy URL", &self.mcp_url), ("Copy Claude Code command", &command)] {
-                    let done = self.copied.is_some_and(|(label, at)| label == name && at.elapsed() < COPIED_NOTE);
-                    let button = egui::Button::image_and_text(
-                        self.brand.glyph(if done { Icon::Check } else { Icon::Copy }, 16., ICE),
-                        if done { "Copied" } else { name },
-                    );
-                    if ui.add_sized([ui.available_width(), 38.], button).clicked() {
-                        ui.ctx().copy_text(value.clone());
-                        self.copied = Some((name, Instant::now()));
-                        ui.ctx().request_repaint_after(COPIED_NOTE);
-                    }
-                }
-            });
     }
 
     fn activity(&self, ui: &mut egui::Ui, bottom: f32) {
@@ -502,16 +484,29 @@ impl App {
 
     fn side(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("side-foot").frame(egui::Frame::new()).show_separator_line(false).show(ui, |ui| {
-            self.mcp(ui);
+            let connect = egui::Button::new((
+                self.brand.glyph(Icon::Cable, 20., CYAN),
+                text("Connect your AI", Weight::SemiBold, 14.),
+            ))
+            .gap(10.)
+            .right_text(self.brand.glyph(Icon::Next, 16., MUTED))
+            .frame_when_inactive(false);
+            if ui.add_sized([ui.available_width(), 42.], connect).clicked() {
+                self.connect_ai.open();
+            }
             ui.horizontal(|ui| {
                 let settings = egui::Button::image_and_text(
                     self.brand.glyph(Icon::Settings, 16., MUTED),
                     text("Settings", Weight::Medium, 13.).color(MUTED),
                 )
                 .frame_when_inactive(false);
-                egui::containers::menu::MenuButton::from_button(settings).ui(ui, |ui| {
-                    ui.checkbox(&mut self.fit, "Fit screen to window");
-                    heyhand_ui::site(ui);
+                let response = ui.add(settings);
+                popup(&response, egui::RectAlign::TOP_START, 244., |ui| {
+                    self.brand.popup_title(ui, "Settings");
+                    if self.brand.menu_row(ui, Icon::Fit, "Fit to window", RowStyle::Toggle(self.fit)).clicked() {
+                        self.fit = !self.fit;
+                    }
+                    self.brand.website(ui);
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     heyhand_ui::version(ui, &self.brand, &self.updater, None)
@@ -567,27 +562,30 @@ impl App {
                     {
                         lock(&self.devices).set_paused(row.id, !row.paused);
                     }
-                    if compact {
-                        if self.brand.tool(ui, Icon::Fit, "Toggle fit to window").clicked() {
-                            self.fit = !self.fit;
-                        }
+                    let (icon, size) =
+                        if self.fit { (Icon::Fit, "Fit to window") } else { (Icon::ActualSize, "Actual size") };
+                    let response = if compact {
+                        self.brand.tool(ui, icon, "Display size")
                     } else {
-                        let size = if self.fit { "Fit to window" } else { "Actual size" };
-                        egui::containers::menu::MenuButton::from_button(
-                            egui::Button::image_and_text(
-                                self.brand.glyph(Icon::Fit, 16., MUTED),
+                        ui.add(
+                            egui::Button::new((
+                                self.brand.glyph(icon, 16., MUTED),
                                 text(size, Weight::Medium, 13.).color(MUTED),
-                            )
+                                self.brand.glyph(Icon::Down, 14., MUTED),
+                            ))
                             .frame_when_inactive(false),
                         )
-                        .ui(ui, |ui| {
-                            for (fit, label) in [(true, "Fit to window"), (false, "Actual size")] {
-                                if ui.selectable_value(&mut self.fit, fit, label).clicked() {
-                                    ui.close();
-                                }
+                    };
+                    popup(&response, egui::RectAlign::BOTTOM_END, 200., |ui| {
+                        for (fit, icon, label) in
+                            [(true, Icon::Fit, "Fit to window"), (false, Icon::ActualSize, "Actual size")]
+                        {
+                            if self.brand.menu_row(ui, icon, label, RowStyle::Checked(self.fit == fit)).clicked() {
+                                self.fit = fit;
+                                ui.close();
                             }
-                        });
-                    }
+                        }
+                    });
                 } else if ui.add_sized([120., 40.], self.brand.action(Icon::Link, "Connect")).clicked() {
                     self.connect(row.id, ui.ctx());
                 }
@@ -812,7 +810,9 @@ impl App {
                 bottom: 10,
             }))
             .show(ui, |ui| self.mirror(ui));
+        self.connect_ai.show(ui.ctx(), &self.brand, &self.mcp_url);
         self.add_dialog(ui.ctx());
+        self.forget_dialog(ui.ctx());
     }
 }
 

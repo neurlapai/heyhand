@@ -9,7 +9,9 @@ use eframe::egui::{
 use eframe::epaint::text::VariationCoords;
 use std::sync::Arc;
 mod art;
+mod popup;
 pub use art::{Gesture, Icon};
+pub use popup::{dialog, dialog_actions, popup, RowStyle};
 
 /// Where the product lives on the web.
 pub const SITE: &str = "heyhand.ai";
@@ -326,40 +328,41 @@ pub fn version(ui: &mut Ui, brand: &Brand, updater: &heyhand_update::Updater, ho
         egui::Button::new(label).frame_when_inactive(false)
     };
     let response = ui.add(button);
-    egui::Popup::from_toggle_button_response(&response)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .frame(egui::Frame::popup(ui.style()).inner_margin(16).corner_radius(16))
-        .show(|ui| {
-            ui.set_width(270.);
+    popup(&response, egui::RectAlign::TOP_END, 292., |ui| {
+        brand.popup_title(ui, "Software update");
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(9, 5)).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 9.;
-            ui.label(text(format!("Heyhand {}", heyhand_update::VERSION), Weight::Bold, 16.));
+            ui.label(text(format!("Installed version {}", heyhand_update::VERSION), Weight::Medium, 13.).color(FAINT));
             if status.version.is_some()
                 && matches!(status.stage, Stage::Available | Stage::Downloading(_) | Stage::Failed(_))
             {
                 update_notice(ui, updater, &status, hold);
             } else {
                 let message = match &status.stage {
-                    Stage::Off => "This build does not update itself.",
+                    Stage::Off => "Automatic updates are disabled in this build.",
                     Stage::Idle => "Heyhand checks for updates automatically.",
                     Stage::Checking => "Checking for updates…",
                     Stage::Current => "You’re up to date.",
                     Stage::Failed(error) => error,
                     _ => "",
                 };
-                ui.add(egui::Label::new(RichText::new(message).size(13.).color(MUTED)).wrap());
-            }
-            if status.stage == Stage::Off {
-                return;
-            }
-            let busy = matches!(status.stage, Stage::Checking | Stage::Downloading(_));
-            if ui.add_enabled(!busy, egui::Button::new("Look for updates now")).clicked() {
-                updater.check();
-            }
-            let mut auto = status.auto;
-            if ui.checkbox(&mut auto, "Install updates automatically").clicked() {
-                updater.set_auto(auto);
+                let ink = if matches!(status.stage, Stage::Failed(_)) { RED } else { MUTED };
+                ui.add(egui::Label::new(text(message, Weight::Medium, 13.).color(ink)).wrap());
             }
         });
+        if status.stage != Stage::Off {
+            ui.add_space(4.);
+            let busy = matches!(status.stage, Stage::Checking | Stage::Downloading(_));
+            ui.add_enabled_ui(!busy, |ui| {
+                if brand.menu_row(ui, Icon::Refresh, "Check for updates", RowStyle::Action).clicked() {
+                    updater.check();
+                }
+            });
+            if brand.menu_row(ui, Icon::Update, "Install automatically", RowStyle::Toggle(status.auto)).clicked() {
+                updater.set_auto(!status.auto);
+            }
+        }
+    });
 }
 
 fn update_notice(ui: &mut Ui, updater: &heyhand_update::Updater, status: &heyhand_update::Status, hold: Option<&str>) {
@@ -372,7 +375,7 @@ fn update_notice(ui: &mut Ui, updater: &heyhand_update::Updater, status: &heyhan
     if !status.notes.is_empty() {
         egui::ScrollArea::vertical().max_height(118.).show(ui, |ui| muted(ui, &status.notes));
     }
-    let wide = [ui.available_width(), 34.0];
+    let wide = [ui.available_width(), 40.0];
     match &status.stage {
         Stage::Downloading(percent) => {
             ui.add(egui::ProgressBar::new(f32::from(*percent) / 100.).show_percentage().fill(CYAN));
@@ -442,10 +445,6 @@ pub fn column(ui: &mut Ui, contents: impl FnOnce(&mut Ui, f32)) {
 /// what is left down to `bottom`, and no less than a few lines.
 pub fn log_height(ui: &Ui, bottom: f32) -> f32 {
     (bottom - ui.cursor().top() - 4.0).max(LOG_MIN)
-}
-
-pub fn dialog() -> egui::Frame {
-    egui::Frame::new().fill(SURFACE).inner_margin(22).corner_radius(18)
 }
 
 #[cfg(test)]

@@ -12,7 +12,8 @@ mod password;
 use eframe::egui;
 use heyhand_host::{Config, Event, Server};
 use heyhand_ui::{
-    caption, primary, text, Brand, Gesture, Icon, Product, Weight, AMBER, CYAN, FAINT, GREEN, MUTED, RED, TEXT,
+    caption, dialog, dialog_actions, primary, text, Brand, Gesture, Icon, Product, RowStyle, Weight, AMBER, CYAN,
+    FAINT, GREEN, MUTED, RED, TEXT,
 };
 use overlay::Overlay;
 use std::collections::VecDeque;
@@ -584,39 +585,40 @@ impl App {
     fn panel(&mut self, ctx: &egui::Context) {
         let Some(panel) = self.panel else { return };
         let controlled = !lock(&self.activity).peers.is_empty();
-        let modal = egui::Modal::new(egui::Id::unique("agent-panel")).frame(heyhand_ui::dialog());
-        let response = modal.show(ctx, |ui| {
-            ui.set_width(306.);
-            ui.spacing_mut().item_spacing.y = 12.;
-            ui.horizontal(|ui| {
-                let title = match panel {
-                    Panel::Settings => "Settings",
-                    Panel::Stop => "Stop control?",
-                    Panel::Forget => "Forget all computers?",
-                    Panel::Pair => "Pair another computer",
-                };
-                ui.label(text(title, Weight::Bold, 19.));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.brand.tool(ui, Icon::Close, "Close").clicked() {
-                        ui.close();
-                    }
-                });
-            });
+        let closed = dialog(ctx, "agent-panel", 306., |ui| {
+            let title = match panel {
+                Panel::Settings => "Settings",
+                Panel::Stop => "Stop control?",
+                Panel::Forget => "Forget all computers?",
+                Panel::Pair => "Pair another computer",
+            };
+            self.brand.dialog_title(ui, title);
             match panel {
                 Panel::Settings => {
                     if let Ok(server) = &self.server {
-                        self.password.show(ui, server, controlled);
-                        if controlled && ui.button("Pair another computer").clicked() {
-                            self.panel = Some(Panel::Pair);
-                        }
-                        if ui.button("Forget all computers…").clicked() {
-                            self.panel = Some(Panel::Forget);
+                        self.password.show(ui, &self.brand, server, controlled);
+                    }
+                    ui.add_space(2.);
+                    ui.spacing_mut().item_spacing.y = 3.;
+                    if self.server.is_ok()
+                        && controlled
+                        && self.brand.menu_row(ui, Icon::Plus, "Pair another computer", RowStyle::Navigate).clicked()
+                    {
+                        self.panel = Some(Panel::Pair);
+                    }
+                    self.brand.website(ui);
+                    if self.server.is_ok()
+                        && self.brand.menu_row(ui, Icon::Trash, "Forget all computers", RowStyle::Danger).clicked()
+                    {
+                        self.panel = Some(Panel::Forget);
+                    }
+                    if self.brand.menu_row(ui, Icon::Power, "Quit agent", RowStyle::Danger).clicked() {
+                        if controlled {
+                            self.panel = Some(Panel::Stop);
+                        } else {
+                            self.quit(ctx);
                         }
                     }
-                    if ui.button("Quit agent").on_hover_text("The close button only minimizes the window.").clicked() {
-                        self.quit(ctx);
-                    }
-                    heyhand_ui::site(ui);
                 }
                 Panel::Pair => {
                     if let Ok(server) = self.server.clone() {
@@ -626,16 +628,13 @@ impl App {
                 }
                 Panel::Stop => {
                     ui.label("Quit the agent to end all sessions. Paired computers can reconnect when you reopen it.");
-                    if ui.add(primary("Quit agent")).clicked() {
+                    if dialog_actions(ui, "Quit agent", true) {
                         self.quit(ctx);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        ui.close();
                     }
                 }
                 Panel::Forget => {
                     ui.label("End all sessions and replace the pairing link. Your saved password will still work.");
-                    if ui.add(primary("Forget all computers")).clicked() {
+                    if dialog_actions(ui, "Forget all", true) {
                         if let Ok(server) = &self.server {
                             let (message, failed) = match server.forget_controllers() {
                                 Ok(()) => ("All computers forgotten".to_owned(), false),
@@ -645,13 +644,10 @@ impl App {
                         }
                         ui.close();
                     }
-                    if ui.button("Cancel").clicked() {
-                        ui.close();
-                    }
                 }
             }
         });
-        if response.should_close() {
+        if closed {
             self.panel = None;
             self.reveal = None;
             self.password = Default::default();

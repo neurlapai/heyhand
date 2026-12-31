@@ -3,7 +3,8 @@ use super::*;
 use egui::{pos2, Image, Rect, TextureHandle};
 use std::time::{Duration, Instant};
 
-// Lucide, in row order in icons.png. See assets/brand/ui/LUCIDE-LICENSE.
+// Row order in icons.png. Controls from Lucide, followed by client marks
+// from @lobehub/icons-static-svg 1.107.0. See both licenses in assets/brand/ui.
 #[derive(Clone, Copy)]
 pub enum Icon {
     Monitor,
@@ -30,6 +31,19 @@ pub enum Icon {
     Keyboard,
     Camera,
     Power,
+    Lock,
+    Down,
+    Edit,
+    Trash,
+    External,
+    Next,
+    Refresh,
+    Key,
+    ActualSize,
+    Codex,
+    Claude,
+    Antigravity,
+    Mcp,
 }
 
 fn cell(index: usize, columns: usize, rows: usize) -> Rect {
@@ -124,7 +138,7 @@ impl Brand {
     }
 
     pub fn glyph(&self, icon: Icon, side: f32, color: Color32) -> Image<'static> {
-        Image::new((self.art.icons.id(), Vec2::splat(side))).uv(cell(icon as usize, 6, 4)).tint(color)
+        Image::new((self.art.icons.id(), Vec2::splat(side))).uv(cell(icon as usize, 6, 7)).tint(color)
     }
 
     pub fn tool(&self, ui: &mut Ui, icon: Icon, label: &str) -> egui::Response {

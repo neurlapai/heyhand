@@ -225,12 +225,10 @@ reachable (port forwarding, a VPN or the SSH tunnel); there is no relay.
 2. On your computer, open `heyhand`, choose **Add a computer**, enter the address and code and press
    **Connect**. The remote screen appears in the window. The computer stays
    in the list, and next time it connects by itself with no code.
-3. Choose **Connect your AI → Copy URL** and give the MCP URL to your AI. For Claude Code,
-   **Copy Claude Code command** gives the whole line:
-
-   ```sh
-   claude mcp add --transport http heyhand http://127.0.0.1:7891/mcp/<secret>
-   ```
+3. Choose **Connect your AI**. Select **Codex**, **Claude Code**, or **Antigravity** to copy a setup
+   command. Run it in your terminal with the corresponding CLI installed (`codex`, `claude`, or `agy`).
+   For manual setup, choose **Other MCP client** and paste the URL into your AI’s MCP settings.
+   Each option includes your private token. Keep the copied text and your shell history private.
 
 4. Ask the AI to do something on the remote computer, and watch it in the app.
 
@@ -250,7 +248,7 @@ itself. The client hides the mirror until the remote user resumes control.
 Use **+** beside **Computers** to connect another agent. All connected
 computers share one MCP URL. Click a computer in the list to see
 its screen. Each one goes by the name its own system gives it, and **Rename** in
-its menu gives it a name of your own. **Forget this computer** removes it.
+its menu gives it a name of your own. Choose **Forget computer** and confirm with **Forget** to remove it.
 
 The AI finds them with the `list_devices` tool and says which one a call is
 for with `device`, the name from that list. With one computer connected it
@@ -311,7 +309,7 @@ Both apps look for a newer release when they start and every six hours after,
 at the project's GitHub releases. When there is one, the version at the foot
 of the window changes to **Update to …**. Select it to see release notes and
 **Install and restart**. The version menu also lets you check for updates
-and choose **Install updates automatically**, which is off at first.
+and choose **Install automatically**, which is off at first.
 
 - An update is installed only if the release's manifest is signed with the
   release key the app was built with, the download has the size and SHA-256
