@@ -217,8 +217,8 @@ reachable (port forwarding, a VPN or the SSH tunnel); there is no relay.
 
 1. On the remote computer, open `heyhand-agent`. It shows an address and a code.
 2. On your computer, open `heyhand`, enter the address and the code and press
-   **Connect**. The remote screen appears in the window. Next time the
-   address is filled in and no code is needed.
+   **Connect**. The remote screen appears in the window. The computer stays
+   in the list, and next time it connects by itself with no code.
 3. Give the AI the MCP URL shown in the app (**Copy URL**). For Claude Code,
    **Copy Claude Code command** gives the whole line:
 
@@ -230,8 +230,19 @@ reachable (port forwarding, a VPN or the SSH tunnel); there is no relay.
 
 The MCP URL works only from your own computer, stays the same between runs,
 and its last part is a secret: anything that has it can control the remote
-computer while the app is connected. `heyhand --connect 'heyhand://...'` connects
-at startup, and `--mcp-port` changes the port.
+computer while the app is connected. `heyhand --connect 'heyhand://...'` adds a
+computer and connects to it at startup, and `--mcp-port` changes the port.
+
+### Several remote computers
+
+**Add a computer** connects another agent; the app keeps any number connected
+at the same time, all behind the one MCP URL. Click a computer in the list to see
+its screen. Each one goes by the name its own system gives it, and **Rename** in
+its menu gives it a name of your own. **Forget this computer** removes it.
+
+The AI finds them with the `list_devices` tool and says which one a call is
+for with `device`, the name from that list. With one computer connected it
+needs neither.
 
 ### Without the window
 
@@ -266,6 +277,7 @@ converts every point to the remote display.
 
 | Tool | Input |
 | --- | --- |
+| `list_devices` | none: the computers and their names |
 | `screenshot` | none |
 | `zoom` | `region`: `[x0, y0, x1, y1]` |
 | `left_click`, `right_click`, `middle_click`, `double_click`, `triple_click` | `coordinate` (optional), `text`: modifiers to hold (optional) |

@@ -1,17 +1,16 @@
 //! MCP over HTTP, on this machine only. The AI is given one URL; its tool
 //! calls arrive here and go through the app, so the window shows them.
 
-use crate::session::Session;
+use crate::devices;
 use anyhow::{anyhow, Context, Result};
 use heyhand_cli::mcp;
 use std::io::Read;
-use std::sync::{Arc, Mutex};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const MAX_BODY: u64 = 1 << 20;
 
-/// The session tool calls go to, if the app is connected.
-pub type Target = Arc<Mutex<Option<Arc<Session>>>>;
+/// The devices tool calls go to.
+pub type Target = devices::Shared;
 
 /// Starts the server and returns the URL to give to an AI.
 pub fn start(port: u16, token: &str, target: Target) -> Result<String> {
@@ -45,11 +44,7 @@ fn answer(mut request: Request, path: &str, target: &Target) {
         match request.as_reader().take(MAX_BODY).read_to_string(&mut body) {
             Err(_) => plain(400, "unreadable body"),
             Ok(_) => {
-                let session = crate::session::lock(target).clone();
-                let reply = mcp::handle_text(&body, &mut |name, input| match &session {
-                    Some(session) => session.run_tool(name, input),
-                    None => Err(anyhow!("the app is not connected to a remote computer; ask the user to connect it")),
-                });
+                let reply = mcp::handle_text(&body, &mut |name, input| devices::run_tool(target, name, input));
                 match reply {
                     Some(reply) => Response::from_string(reply.to_string())
                         .with_header(header("Content-Type", "application/json"))

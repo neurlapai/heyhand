@@ -391,7 +391,13 @@ fn serve(tcp: TcpStream, tls: Arc<ServerConfig>, shared: &Shared, id: u64, peer:
                 bail!("protocol version {version} is not supported");
             }
             let (width, height) = lock(&shared.desktop).size()?;
-            let hello = Response::Hello { version: PROTOCOL_VERSION, width, height, backend: Desktop::NAME.into() };
+            let hello = Response::Hello {
+                version: PROTOCOL_VERSION,
+                width,
+                height,
+                backend: Desktop::NAME.into(),
+                name: computer_name(),
+            };
             write_json(&mut stream, &hello)?;
         }
         Request::Pair { version, message, with } => return pair(&mut stream, shared, version, &message, with, peer),
@@ -798,6 +804,27 @@ fn load_identity(dir: &Path, reset: bool) -> Result<Identity> {
     }
     let read = |path: &Path| std::fs::read(path).with_context(|| format!("cannot read {}", path.display()));
     Ok(Identity { cert: read(&cert)?, key: read(&key)?, token: String::from_utf8(read(&token)?)?.trim().to_owned() })
+}
+
+/// What this computer calls itself, for controllers to show: its host name
+/// without a domain. Empty if the system does not say.
+pub fn computer_name() -> String {
+    #[cfg(windows)]
+    let name = std::env::var("COMPUTERNAME").unwrap_or_default();
+    #[cfg(unix)]
+    let name = {
+        extern "C" {
+            fn gethostname(name: *mut std::ffi::c_char, length: usize) -> std::ffi::c_int;
+        }
+        let mut bytes = [0u8; 256];
+        // One byte short, so the name always ends within the buffer.
+        match unsafe { gethostname(bytes.as_mut_ptr().cast(), bytes.len() - 1) } {
+            0 => String::from_utf8_lossy(bytes.split(|b| *b == 0).next().unwrap_or_default()).into_owned(),
+            _ => String::new(),
+        }
+    };
+    let name = name.split('.').next().unwrap_or_default().trim();
+    name.chars().filter(|c| !c.is_control()).take(64).collect()
 }
 
 /// Where the password is kept, in the state directory.

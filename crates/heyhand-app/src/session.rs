@@ -25,7 +25,8 @@ pub enum Status {
     Disconnected,
     Connecting,
     Connected {
-        host: String,
+        /// What the remote computer calls itself; empty if its agent does not say.
+        name: String,
         width: u32,
         height: u32,
     },
@@ -56,12 +57,11 @@ pub struct View {
     pub log: VecDeque<LogLine>,
     /// The AI's latest click: where, as a fraction of the display, and when.
     pub click: Option<((f32, f32), Instant)>,
-    pub started: Instant,
 }
 
 impl View {
     pub fn new() -> Self {
-        Self { status: Status::Disconnected, frame: None, log: VecDeque::new(), click: None, started: Instant::now() }
+        Self { status: Status::Disconnected, frame: None, log: VecDeque::new(), click: None }
     }
 
     fn log(&mut self, text: String, failed: bool) {
@@ -172,7 +172,7 @@ impl Session {
     fn mirror_once(&self) -> Result<()> {
         let mut conn = Connection::connect(&self.pairing)?;
         let (width, height) = (conn.info().width, conn.info().height);
-        lock(&self.view).status = Status::Connected { host: self.pairing.host.clone(), width, height };
+        lock(&self.view).status = Status::Connected { name: conn.info().name.clone(), width, height };
         let mut seq = lock(&self.view).frame.as_ref().map_or(0, |f| f.seq);
         while !self.stop.load(Ordering::Relaxed) {
             let began = Instant::now();
