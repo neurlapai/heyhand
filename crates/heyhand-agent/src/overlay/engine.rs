@@ -1,7 +1,7 @@
 //! What is on the screen and when, the same on every system. A [`Backend`]
 //! makes the windows, says where the pointer is and watches the mouse.
 
-use super::{beneath, premultiplied, signed_distance, Pressed, State, ARROW, ZONE_BUTTON, ZONE_NONE};
+use super::{beneath, premultiplied, Pressed, State, ZONE_BUTTON, ZONE_NONE};
 use crate::notice::{self, Painter, View};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -24,6 +24,8 @@ const GLIDE: f32 = 0.035;
 const CYAN: [f32; 3] = [34.0, 211.0, 238.0];
 const TEAL: [f32; 3] = [14.0, 116.0, 144.0];
 const WHITE: [f32; 3] = [255.0, 255.0, 255.0];
+/// How wide and high the pointer's symbol is, in units of about a pixel at 100% scaling.
+const POINTER_SIDE: f32 = 24.0;
 /// How long the message stays large when control begins.
 const LARGE: Duration = Duration::from_millis(5000);
 /// How long it says that control has ended.
@@ -189,18 +191,7 @@ impl<S: Surface> Scene<S> {
         let tip = (26.0 * scale) as i32;
         let size = tip + (34.0 * scale) as i32;
         let pointer = Layer::new(backend, [0, 0, size, size], 1)?;
-        let mut arrow = vec![0u32; (size * size) as usize];
-        for (i, pixel) in arrow.iter_mut().enumerate() {
-            let p = ((i as i32 % size - tip) as f32 / scale, (i as i32 / size - tip) as f32 / scale);
-            // Distances in screen pixels, so edges are one pixel soft at any scale.
-            let d = signed_distance(&ARROW, p) * scale;
-            let shade = (p.1 / 19.0).clamp(0.0, 1.0);
-            let fill_color = [0, 1, 2].map(|i| CYAN[i] + (TEAL[i] - CYAN[i]) * shade);
-            let fill = premultiplied(fill_color, 0.5 - d);
-            let rim = premultiplied(WHITE, 0.5 - (d - 1.6 * scale));
-            let shadow = premultiplied([0.0; 3], 0.28 * (1.0 - (d - 1.6 * scale) / (3.0 * scale)));
-            *pixel = beneath(beneath(fill, rim), shadow);
-        }
+        let arrow = symbol_pointer(size, tip, scale);
         let at = backend.pointer().unwrap_or((w / 2, h / 2));
         Some(Self { screen, strips, pointer, arrow, tip, scale, at: (at.0 as f32, at.1 as f32), rippling: false })
     }
@@ -275,6 +266,71 @@ impl<S: Surface> Scene<S> {
         let (x, y) = (self.at.0.round() as i32 - tip, self.at.1.round() as i32 - tip);
         self.pointer.surface.present(x, y, 255);
     }
+}
+
+/// The brand's symbol as a pointer, in a picture `size` pixels square with
+/// the symbol's tip at `tip` from both edges. A white rim and a soft shadow
+/// keep it in view on a screen of any colour.
+fn symbol_pointer(size: i32, tip: i32, scale: f32) -> Vec<u32> {
+    let side = ((POINTER_SIDE * scale) as u32).max(8);
+    let Ok(symbol) = image::load_from_memory(heyhand_ui::SYMBOL) else { return vec![0; (size * size) as usize] };
+    let symbol = image::imageops::resize(&symbol.to_rgba8(), side, side, image::imageops::FilterType::Triangle);
+    // Where the symbol's corner goes, so that its tip lands on `tip`.
+    let side = side as i32;
+    let corner = (
+        tip - (heyhand_ui::SYMBOL_TIP.0 * side as f32).round() as i32,
+        tip - (heyhand_ui::SYMBOL_TIP.1 * side as f32).round() as i32,
+    );
+    let at = |x: i32, y: i32| {
+        let (sx, sy) = (x - corner.0, y - corner.1);
+        (sx >= 0 && sy >= 0 && sx < side && sy < side).then(|| symbol.get_pixel(sx as u32, sy as u32).0)
+    };
+    // How far each pixel is from the symbol, in pixels: two sweeps, each
+    // taking the least of what its neighbours already know.
+    let far = (size * 2) as f32;
+    let mut away: Vec<f32> = (0..size * size)
+        .map(|i| if at(i % size, i / size).is_some_and(|pixel| pixel[3] >= 128) { 0.0 } else { far })
+        .collect();
+    let near = |away: &[f32], x: i32, y: i32, cost: f32| {
+        if x >= 0 && y >= 0 && x < size && y < size {
+            away[(y * size + x) as usize] + cost
+        } else {
+            far
+        }
+    };
+    const DIAGONAL: f32 = std::f32::consts::SQRT_2;
+    for y in 0..size {
+        for x in 0..size {
+            let least = [(-1, 0, 1.0), (0, -1, 1.0), (-1, -1, DIAGONAL), (1, -1, DIAGONAL)]
+                .into_iter()
+                .fold(away[(y * size + x) as usize], |least, (dx, dy, cost)| {
+                    least.min(near(&away, x + dx, y + dy, cost))
+                });
+            away[(y * size + x) as usize] = least;
+        }
+    }
+    for y in (0..size).rev() {
+        for x in (0..size).rev() {
+            let least = [(1, 0, 1.0), (0, 1, 1.0), (1, 1, DIAGONAL), (-1, 1, DIAGONAL)]
+                .into_iter()
+                .fold(away[(y * size + x) as usize], |least, (dx, dy, cost)| {
+                    least.min(near(&away, x + dx, y + dy, cost))
+                });
+            away[(y * size + x) as usize] = least;
+        }
+    }
+    let (rim_width, shadow_width) = (1.6 * scale, 3.0 * scale);
+    (0..size * size)
+        .map(|i| {
+            let d = away[i as usize];
+            let fill = at(i % size, i / size).map_or(0, |[r, g, b, a]| {
+                premultiplied([f32::from(r), f32::from(g), f32::from(b)], f32::from(a) / 255.0)
+            });
+            let rim = premultiplied(WHITE, 0.5 - (d - rim_width));
+            let shadow = premultiplied([0.0; 3], 0.28 * (1.0 - (d - rim_width) / shadow_width));
+            beneath(beneath(fill, rim), shadow)
+        })
+        .collect()
 }
 
 /// The message that says who controls this computer.
@@ -580,5 +636,24 @@ pub(crate) fn run<B: Backend>(backend: B, state: Arc<State>) {
 fn run_handler(handler: &Mutex<Option<Pressed>>) {
     if let Some(handler) = handler.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         handler();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pointer_is_the_symbol_with_its_tip_in_place() {
+        let (size, tip, scale) = (90, 39, 1.5);
+        let picture = symbol_pointer(size, tip, scale);
+        assert_eq!(picture.len(), (size * size) as usize);
+        let alpha = |x: i32, y: i32| picture[(y * size + x) as usize] >> 24;
+        assert_eq!(alpha(0, 0), 0, "clear far from the symbol");
+        assert_eq!(alpha(size - 1, 0), 0);
+        // A little way in from the tip is the symbol itself; a little way out is its rim.
+        assert_eq!(alpha(tip + 6, tip + 6), 255);
+        assert!(alpha(tip - 1, tip - 1) > 200, "the rim reaches past the tip");
+        assert_eq!(alpha(tip - 12, tip - 12), 0, "and ends soon after");
     }
 }
