@@ -21,16 +21,16 @@ struct Args {
     #[arg(long)]
     advertise: Option<String>,
 
-    /// X display to control. Defaults to $DISPLAY.
+    /// X display to control. Defaults to $DISPLAY. Naming one chooses X11 even in a Wayland session.
     #[cfg_attr(windows, arg(hide = true))]
     #[arg(long)]
     display: Option<String>,
 
-    /// Start even in a Wayland session. There, X11 reaches only XWayland
+    /// Use X11 even in a Wayland session. There, X11 reaches only XWayland
     /// applications: screenshots are incomplete and other windows ignore input.
     #[cfg_attr(windows, arg(hide = true))]
     #[arg(long)]
-    allow_wayland: bool,
+    x11: bool,
 
     /// Where the certificate, key and token are kept.
     #[arg(long, env = "HEYHAND_HOST_STATE")]
@@ -52,7 +52,7 @@ fn main() -> Result<()> {
         listen: args.listen,
         advertise: args.advertise,
         display: args.display,
-        allow_wayland: args.allow_wayland,
+        x11: args.x11,
         state_dir: args.state_dir,
         reset: args.reset,
     };

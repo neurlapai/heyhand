@@ -24,7 +24,6 @@ pub fn keysym_for_char(c: char) -> u32 {
 }
 
 /// The character a keysym produces, if it is a character and not a named key.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 pub fn char_for_keysym(keysym: u32) -> Option<char> {
     match keysym {
         0x20..=0x7e | 0xa0..=0xff => char::from_u32(keysym),

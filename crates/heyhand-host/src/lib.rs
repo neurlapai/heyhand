@@ -2,11 +2,16 @@
 //! and injects mouse and keyboard input for a controller that presents the
 //! token from the pairing URL. The `heyhand-host` and `heyhand-agent` programs run it.
 
-#[cfg(any(windows, target_os = "macos"))]
 mod arrow;
 mod keys;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod layout;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod wayland;
 #[cfg(windows)]
 mod windows;
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -20,6 +25,8 @@ use heyhand_core::{MAX_REQUEST_FRAME, PROTOCOL_VERSION};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{imageops, ExtendedColorType, ImageEncoder};
+#[cfg(all(unix, not(target_os = "macos")))]
+use linux::Linux as Desktop;
 #[cfg(target_os = "macos")]
 use macos::MacOs as Desktop;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -30,8 +37,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows::Windows as Desktop;
-#[cfg(all(unix, not(target_os = "macos")))]
-use x11::X11 as Desktop;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause before each attempt to pair with a code. Attempts are taken one at a
@@ -53,16 +58,19 @@ const MAX_SCROLL: u32 = 100;
 const JPEG_QUALITY: u8 = 75;
 
 /// How to run the server. `Default` listens on every address, port 7890.
+/// Tells why the screen is no longer shared, once it is not.
+type Watch = Box<dyn Fn() -> Option<String> + Send + Sync>;
+
 pub struct Config {
     /// Address to listen on.
     pub listen: SocketAddr,
     /// Host name or address to put in the pairing URL, if not this machine's
     /// address on its network.
     pub advertise: Option<String>,
-    /// X display to control, if not `$DISPLAY`.
+    /// X display to control, if not `$DISPLAY`. Naming one chooses X11 even in a Wayland session.
     pub display: Option<String>,
-    /// Start even in a Wayland session, where X11 reaches XWayland applications only.
-    pub allow_wayland: bool,
+    /// Use X11 even in a Wayland session, where it reaches XWayland applications only.
+    pub x11: bool,
     /// Where the certificate, key and token are kept.
     pub state_dir: Option<PathBuf>,
     /// Replace the certificate and token.
@@ -75,7 +83,7 @@ impl Default for Config {
             listen: SocketAddr::from(([0, 0, 0, 0], heyhand_core::DEFAULT_PORT)),
             advertise: None,
             display: None,
-            allow_wayland: false,
+            x11: false,
             state_dir: None,
             reset: false,
         }
@@ -131,6 +139,12 @@ struct Identity {
 
 struct Shared {
     desktop: Mutex<Desktop>,
+    backend: &'static str,
+    /// Tells why the screen is no longer shared, on a desktop that can stop the sharing.
+    stopped: Mutex<Option<Watch>>,
+    /// The display the server was asked to control, to open it again.
+    #[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
+    display: (Option<String>, bool),
     /// What a paired controller presents. Replacing it forgets them all.
     token: Mutex<String>,
     /// Counts replacements of the token, so open connections notice.
@@ -243,18 +257,15 @@ impl Server {
             Some(dir) => dir,
             None => default_state_dir()?,
         };
-        let wayland = cfg!(unix)
-            && (std::env::var_os("WAYLAND_DISPLAY").is_some()
-                || std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "wayland"));
-        if wayland && !config.allow_wayland {
-            bail!(
-                "this is a Wayland session, which the agent cannot capture or control yet. \
-                 Log in to an X11 session. (The console agent, heyhand-host, can control \
-                 XWayland applications only, with --allow-wayland.)"
-            );
-        }
         let identity = load_identity(&state_dir, config.reset)?;
-        let desktop = Desktop::open(config.display.as_deref())?;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let (desktop, backend, stopped) = {
+            let desktop = Desktop::open(config.display.as_deref(), config.x11, &state_dir)?;
+            let (backend, stopped) = (desktop.name(), desktop.watch());
+            (desktop, backend, stopped)
+        };
+        #[cfg(not(all(unix, not(target_os = "macos"))))]
+        let (desktop, backend, stopped) = (Desktop::open(config.display.as_deref())?, Desktop::NAME, None);
         let (width, height) = desktop.size()?;
         let tls = heyhand_core::tls::server_config(identity.cert.clone(), identity.key)?;
         let listener = TcpListener::bind(config.listen)
@@ -272,6 +283,9 @@ impl Server {
         };
         let shared = Arc::new(Shared {
             desktop: Mutex::new(desktop),
+            backend,
+            stopped: Mutex::new(stopped),
+            display: (config.display.clone(), config.x11),
             token: Mutex::new(identity.token),
             generation: AtomicU64::new(0),
             state_dir: state_dir.clone(),
@@ -299,7 +313,7 @@ impl Server {
                 });
             }
         });
-        Ok(Self { pairing, host, listen: config.listen, width, height, backend: Desktop::NAME, shared })
+        Ok(Self { pairing, host, listen: config.listen, width, height, backend, shared })
     }
 
     /// Has `around` called with `true` before and `false` after each screen
@@ -307,6 +321,26 @@ impl Server {
     /// itself shows on the screen should be gone in between.
     pub fn around_plain_captures(&self, around: impl Fn(bool) + Send + Sync + 'static) {
         *self.shared.around_capture.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(around));
+    }
+
+    /// Why the screen is no longer shared, if the person at this computer
+    /// stopped the sharing through their desktop. Controllers are refused until
+    /// [`Self::share_again`].
+    pub fn stopped(&self) -> Option<String> {
+        self.shared.stopped.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|watch| watch())
+    }
+
+    /// Asks the desktop for the screen again after the sharing was stopped.
+    /// This can wait for the person at this computer, as starting did.
+    pub fn share_again(&self) -> Result<()> {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let (display, x11) = &self.shared.display;
+            let desktop = Desktop::open(display.as_deref(), *x11, &self.shared.state_dir)?;
+            *self.shared.stopped.lock().unwrap_or_else(|e| e.into_inner()) = desktop.watch();
+            *lock(&self.shared.desktop) = desktop;
+        }
+        Ok(())
     }
 
     /// While paused, every request is refused and nothing stays pressed.
@@ -397,7 +431,7 @@ fn serve(tcp: TcpStream, tls: Arc<ServerConfig>, shared: &Shared, id: u64, peer:
                 version: PROTOCOL_VERSION,
                 width,
                 height,
-                backend: Desktop::NAME.into(),
+                backend: shared.backend.into(),
                 name: computer_name(),
             };
             write_json(&mut stream, &hello)?;
@@ -566,6 +600,9 @@ fn run(shared: &Shared, request: Request) -> Result<(Response, Option<Vec<u8>>)>
     let desktop = &shared.desktop;
     match request {
         Request::Type { text } if text.chars().count() <= MAX_TEXT_CHARS => {
+            // Text is refused whole, before its first piece is on the screen.
+            #[cfg(all(unix, not(target_os = "macos")))]
+            lock(desktop).check_text(&text)?;
             let chars: Vec<char> = text.chars().collect();
             for piece in chars.chunks(TYPE_PIECE) {
                 if shared.paused.load(Ordering::Relaxed) {
@@ -791,6 +828,15 @@ pub fn missing_permissions() -> Vec<Permission> {
 pub fn ask_for_permissions() {
     #[cfg(target_os = "macos")]
     macos::ask_for_permissions();
+}
+
+/// Whether the server starts only after the person at this computer allows
+/// it, which may take them a while. A Wayland session asks so.
+pub fn asks_before_starting() -> bool {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    return linux::wayland_session();
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    false
 }
 
 pub fn default_state_dir() -> Result<PathBuf> {

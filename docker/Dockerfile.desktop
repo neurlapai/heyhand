@@ -5,6 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       xvfb openbox xterm x11-apps x11-utils x11-xserver-utils xdotool \
       fonts-dejavu-core mousepad dbus-x11 curl \
       libgl1 libegl1 libgl1-mesa-dri libxkbcommon0 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 libx11-xcb1 \
+      libpipewire-0.3-0 \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd -m desk
 USER desk

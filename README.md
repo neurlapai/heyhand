@@ -26,7 +26,7 @@ program, `heyhand-host`, and there is a command-line controller, `heyhand-cli`.
 
 | | Windows (10 or later, 64-bit) | Linux | macOS |
 | --- | --- | --- | --- |
-| Agent (the controlled computer) | yes | X11 sessions only, not Wayland | yes (Apple silicon) |
+| Agent (the controlled computer) | yes | X11, and Wayland on GNOME | yes (Apple silicon) |
 | App and `heyhand-cli` (the computer with the AI) | yes | yes, X11 and Wayland | yes (Apple silicon) |
 
 The two sides need not match: the Windows app has controlled a Linux agent,
@@ -42,8 +42,31 @@ and the Linux app a Windows agent.
   display scaling above 100%, several monitors, and video or protected content.
   Text is typed at about 30 characters a second, because faster typing loses
   characters in some applications.
-- Linux: in a Wayland session the agent refuses to start unless given
-  `--allow-wayland`, which reaches XWayland applications only.
+- Linux, X11: it controls the whole X screen.
+- Linux, Wayland: no program may read the screen or send input there on its
+  own, so the agent asks the desktop through its portal (the same one that
+  screen sharing in a video call uses). The first time, the desktop asks the
+  person at the computer: choose the screen, turn on **Allow Remote
+  Interaction** and press **Share**. With **Remember This Selection** ticked,
+  later starts ask nothing. The desktop shows its own sign that the screen is
+  shared, with a button that stops it; the agent's window then offers **Share
+  again**. It controls the one screen that was chosen.
+  Tested on GNOME 50 running without a monitor in a container, at 100% and
+  200% display scaling; not yet on a real GNOME session. KDE has the same
+  portal and is untested. Desktops without the RemoteDesktop portal (Sway,
+  Hyprland) cannot be controlled, and the agent says so.
+  In a Wayland session the desktop presses a key for a character only if the
+  keyboard layout that is active has it, and drops any other silently. The
+  agent therefore refuses text it cannot type, whole and with a message, where
+  X11 would type anything: characters no layout of the keyboard has (an `é`
+  with only a US layout), and characters of a layout that is not the active
+  one (Latin letters while Arabic is active), for which the message says to
+  switch the layout, which the AI can do with `super+space`. Which layout is
+  active is known on GNOME only; elsewhere, with several layouts, characters
+  of the inactive ones are dropped unnoticed. Shortcuts such as `ctrl+c` are
+  pressed by the place of their key and work whichever layout is active.
+  `heyhand-host --x11` uses X11 in a Wayland session instead, which reaches
+  XWayland applications only.
 
 - macOS: the agent controls the main display. macOS lets it do nothing until
   the person at the Mac allows it in System Settings, Privacy & Security:
@@ -56,9 +79,11 @@ and the Linux app a Windows agent.
   are pressed by key position on a US keyboard, and typed text is sent as
   characters, so an application's own autocorrection still applies to it.
 
-Not built yet: a native Wayland agent. Each agent backend is one file in
+Not built yet: the on-screen indicator in a Wayland session, where the
+agent's window stays in view instead. Each agent backend is one file in
 `crates/heyhand-host/src/` behind the wire protocol, so each is an addition,
-not a rewrite. The app is built with egui and needs OpenGL.
+not a rewrite. The app is built with egui and needs OpenGL. On Linux the agent
+needs the PipeWire library (`libpipewire-0.3`), which desktops come with.
 
 On Windows the app keeps its MCP secret and the saved pairing in
 `%APPDATA%\heyhand`, protected by that folder's per-user permissions.
@@ -66,7 +91,9 @@ On Windows the app keeps its MCP secret and the saved pairing in
 ## Build
 
 ```sh
-cargo build --release          # needs Rust 1.94.1 or later and a C compiler
+cargo build --release          # needs Rust 1.94.1 or later and a C compiler; on Linux also the
+                               # PipeWire headers, clang and pkg-config (Debian: libpipewire-0.3-dev
+                               # libclang-dev clang pkg-config)
 # no Rust installed? build in a container instead:
 scripts/cargo build --release
 ```
@@ -197,7 +224,7 @@ How each system does it:
 | Linux, X11 with a compositor | X11 cannot leave a window out of a capture. The indicator leaves the screen for the moment of each screenshot the AI takes, which shows as a brief blink; the app's mirror shows it. | Raw input events name their device, and the controller's come from the X server's test device. X11 cannot keep a click from the window beneath, so a press on the message reaches that window too. |
 
 Where none of this can be had (Windows before version 2004, an X11 desktop
-without a compositor) nothing is drawn on the screen and the agent's window
+without a compositor, a Wayland session) nothing is drawn on the screen and the agent's window
 stays in view to say that the computer is controlled. On Windows they cannot
 appear over the lock screen, the UAC prompt or a full-screen game.
 
@@ -375,7 +402,7 @@ misdirect it.
 | Path | What |
 | --- | --- |
 | `crates/heyhand-core` | wire protocol, framing, pinned TLS, blocking client |
-| `crates/heyhand-host` | the agent's server with its Windows and X11 backends, and the console agent |
+| `crates/heyhand-host` | the agent's server with its Windows, macOS, X11 and Wayland backends, and the console agent |
 | `crates/heyhand-agent` | the agent as a desktop app |
 | `crates/heyhand-cli` | the tool layer, the MCP server, the Claude agent and the CLI |
 | `crates/heyhand-app` | the desktop app: connection, MCP over HTTP, live mirror |

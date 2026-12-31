@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Runs cargo inside a Rust container, for machines without a Rust toolchain.
+# Runs cargo inside a container that has Rust and what the Linux build needs,
+# for machines without a Rust toolchain.
 # Usage: scripts/cargo build --release
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$root/.cache/cargo-home"
+docker build -q -f "$root/docker/Dockerfile.linux-build" -t heyhand-linux-build "$root/docker" >/dev/null
 exec docker run --rm -i \
   --user "$(id -u):$(id -g)" \
   -v "$root":/work -w /work \
   -e CARGO_HOME=/work/.cache/cargo-home \
   -e HOME=/work/.cache \
   ${ANTHROPIC_API_KEY:+-e ANTHROPIC_API_KEY} \
-  rust:slim-bookworm cargo "$@"
+  heyhand-linux-build cargo "$@"
