@@ -295,9 +295,11 @@ while a request waits.
   computer's menu turns the question back on.
 - **Deny** refuses, and the AI is told that you declined.
 
-One AI has a computer at a time. A second one that asks while the first has it
-is always put to you, also with asking turned off, and allowing it takes the
-computer from the first. Access ends when the AI calls `release_access`, when
+One AI has a computer at a time. A second one that asks while the first is at
+work there (it made a call in the last minute) is always put to you, also with
+asking turned off, and allowing it takes the computer from the first. With
+asking turned off, one that went quiet without giving the computer back, as an
+AI program that was closed does, is replaced without a question. Access ends when the AI calls `release_access`, when
 its program closes the MCP session, when you choose **End AI access** in the
 computer's menu or disconnect the computer, and by itself after 15 minutes
 without a call. The remote computer then goes back to **Connected**.

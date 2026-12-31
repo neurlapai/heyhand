@@ -22,6 +22,9 @@ const IDLE: Duration = Duration::from_secs(15 * 60);
 const ANSWER_WAIT: Duration = Duration::from_secs(45);
 /// How long a request nobody waits on any more stays on show.
 const ASK_KEPT: Duration = Duration::from_secs(10 * 60);
+/// How long after an AI's last call it counts as at work on a computer, which
+/// another AI is then not given without the user being asked.
+const BUSY: Duration = Duration::from_secs(60);
 /// What an AI that gives no name is called.
 const UNNAMED: &str = "An AI";
 
@@ -332,6 +335,14 @@ impl Devices {
         }
     }
 
+    /// Makes the AI that has a device look as if it last used it `ago`.
+    #[cfg(test)]
+    fn idle_for(&mut self, id: u64, ago: Duration) {
+        if let Some(access) = self.find_mut(id).and_then(|d| d.access.as_mut()) {
+            access.used = Instant::now().checked_sub(ago).expect("the clock has run that long");
+        }
+    }
+
     /// Ends everything an MCP session holds, as it closes.
     pub fn forget_caller(&mut self, session: &str) {
         for device in &mut self.list {
@@ -580,8 +591,10 @@ fn request(devices: &Shared, caller: &Caller, id: u64, session: &Session, input:
             return Err(declined());
         }
         let ask = Ask { ai: ai.clone(), reason, holder: caller.session.clone(), asked: Instant::now() };
-        // Not asking is for a computer that is free: taking it from another AI is the user's to decide.
-        if device.open && device.access.is_none() {
+        // Not asking is for a computer that is free, or left by an AI that went
+        // without giving it back, as a program that is closed does. Taking it
+        // from one at work is the user's to decide.
+        if device.open && device.access.as_ref().is_none_or(|access| access.used.elapsed() > BUSY) {
             device.grant(ask);
             drop(list);
             return granted(&label);
@@ -804,7 +817,14 @@ mod tests {
         }
         lock(&shared).answer(a, false, false);
         assert!(!third.join().unwrap());
-        assert!(call("two", RELEASE_ACCESS).contains("released"));
+        // One that went quiet, as a closed program does, is replaced without a question.
+        lock(&shared).idle_for(a, BUSY + Duration::from_secs(1));
+        assert!(call("three", REQUEST_ACCESS).contains("granted"));
+        assert!(call("two", "screenshot").contains("request_access"));
+        // And one that is left alone long enough loses the computer.
+        lock(&shared).idle_for(a, IDLE + Duration::from_secs(1));
+        lock(&shared).expire();
+        assert!(lock(&shared).rows()[0].ai.is_none());
         assert!(call("two", REQUEST_ACCESS).contains("granted"));
         lock(&shared).forget_caller("two");
         assert!(lock(&shared).rows()[0].ai.is_none());

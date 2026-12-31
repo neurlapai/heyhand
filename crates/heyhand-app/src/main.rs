@@ -112,8 +112,20 @@ fn run() -> Result<()> {
         options,
         Box::new(move |cc| {
             let (ctx, used) = (cc.egui_ctx.clone(), devices.clone());
+            // A request is the user's to answer wherever the window is, also
+            // minimized, when it draws nothing by itself.
             let asked = ctx.clone();
-            lock(&devices).wake_with(move || asked.request_repaint());
+            lock(&devices).wake_with(move || {
+                asked.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                asked.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
+                asked.request_repaint();
+            });
+            // Access runs out whether or not the window is drawn.
+            let timed = devices.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(20));
+                lock(&timed).expire();
+            });
             // An update does not install itself in the middle of the AI's work.
             let (busy, repaint) = (move || lock(&used).ai_at_work(), move || ctx.request_repaint());
             let updater = heyhand_update::Updater::start(heyhand_update::Product::App, &config_dir, busy, repaint);
@@ -137,7 +149,6 @@ fn run() -> Result<()> {
                 texture: None,
                 shown: None,
                 ring: None,
-                asking: Vec::new(),
                 started: Instant::now(),
             }))
         }),
@@ -180,8 +191,6 @@ struct App {
     shown: Option<(u64, u64)>,
     /// Where the pointer is drawn, as a fraction of the display.
     ring: Option<(f32, f32)>,
-    /// The devices an AI was asking for when the window was last drawn.
-    asking: Vec<u64>,
     started: Instant,
 }
 
@@ -894,15 +903,7 @@ impl eframe::App for App {
         }
         self.finish_pairing(ui.ctx());
         lock(&self.devices).learn_names();
-        // A request is the user's to answer, wherever the window is.
         lock(&self.devices).expire();
-        let asking: Vec<u64> =
-            lock(&self.devices).rows().iter().filter(|row| row.asking.is_some()).map(|row| row.id).collect();
-        if asking.iter().any(|id| !self.asking.contains(id)) {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
-        }
-        self.asking = asking;
         let top_padding = self.brand.background(ui, frame);
         self.layout(ui, top_padding);
     }
