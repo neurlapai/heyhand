@@ -97,7 +97,13 @@ fn run() -> Result<()> {
         None => default_config_dir()?,
     };
     if let Some(Command::Mcp) = args.command {
-        return heyhand_cli::bridge::serve(&config_dir);
+        // An AI program that goes away mid-message is an ordinary ending,
+        // and nothing for a window to report.
+        if let Err(error) = heyhand_cli::bridge::serve(&config_dir) {
+            eprintln!("heyhand mcp: {error:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
     }
     std::fs::create_dir_all(&config_dir).with_context(|| format!("cannot create {}", config_dir.display()))?;
 

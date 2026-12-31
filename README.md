@@ -342,6 +342,9 @@ use `heyhand mcp` instead of the URL. It is the same MCP server over stdio, by
 way of the Heyhand app running on this computer: it finds the app by itself,
 so there is nothing to copy, and everything above holds, the question to the
 user included. While the app is closed, the tools say that it has to be opened.
+When the AI program closes, the computer it was let onto is given back at
+once; if the program is killed instead, that happens by itself as described
+above.
 
 ```sh
 claude mcp add heyhand -- /path/to/heyhand mcp

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 /// The file in the app's folder that says where its MCP server is.
@@ -76,6 +77,12 @@ fn read(path: &Path) -> Option<Endpoint> {
 pub struct Bridge {
     file: PathBuf,
     http: ureq::Agent,
+    told: Mutex<Told>,
+}
+
+/// What the two ends have told each other.
+#[derive(Default)]
+struct Told {
     /// The program's hello, to say again to an app started since.
     hello: Option<String>,
     /// The session the app gave, and the instance of the app that gave it.
@@ -92,92 +99,136 @@ impl Bridge {
             .proxy(None)
             .http_status_as_error(false)
             .build();
-        Self { file: dir.join(ENDPOINT), http: config.into(), hello: None, session: None }
+        Self { file: dir.join(ENDPOINT), http: config.into(), told: Mutex::default() }
+    }
+
+    fn told(&self) -> MutexGuard<'_, Told> {
+        self.told.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Answers one JSON-RPC message with the app's answer. While the app is
     /// not running, the bridge answers what needs no app, and says of a tool
     /// call that the app has to be opened. `None` means nothing is sent back.
-    pub fn answer(&mut self, line: &str) -> Option<Value> {
-        let hello = serde_json::from_str::<Value>(line)
-            .is_ok_and(|message| message.get("method").and_then(Value::as_str) == Some("initialize"));
+    ///
+    /// Several messages may be answered at once, each on its own thread.
+    pub fn answer(&self, line: &str) -> Option<Value> {
+        let hello = is_hello(line);
         if hello {
-            self.hello = Some(line.to_owned());
-            self.session = None;
+            *self.told() = Told { hello: Some(line.to_owned()), session: None };
         }
         match self.forward(line, hello) {
             Ok(reply) => reply,
             Err(error) => {
-                self.session = None;
+                self.told().session = None;
                 mcp::handle_text(line, &mut |_, _| bail!("{error:#}"))
             }
         }
     }
 
-    fn forward(&mut self, line: &str, hello: bool) -> Result<Option<Value>> {
+    fn forward(&self, line: &str, hello: bool) -> Result<Option<Value>> {
         let Some(endpoint) = read(&self.file) else { bail!(NOT_OPEN) };
-        // An app started since knows nothing of the session before.
-        if self.session.as_ref().is_some_and(|(instance, _)| *instance != endpoint.instance) {
-            self.session = None;
-        }
-        if self.session.is_none() && !hello {
-            if let Some(hello) = self.hello.clone() {
-                self.post(&endpoint, &hello)?;
+        let session = {
+            let mut told = self.told();
+            // An app started since knows nothing of the session before.
+            if told.session.as_ref().is_some_and(|(instance, _)| *instance != endpoint.instance) {
+                told.session = None;
             }
+            if told.session.is_none() && !hello {
+                // Said while the others wait, so that they join the same session.
+                if let Some(hello) = told.hello.clone() {
+                    let (_, given) = self.post(&endpoint, &hello, None)?;
+                    told.session = given.map(|id| (endpoint.instance.clone(), id));
+                }
+            }
+            told.session.as_ref().map(|(_, id)| id.clone())
+        };
+        let (reply, given) = self.post(&endpoint, line, session.as_deref())?;
+        if let Some(id) = given {
+            self.told().session = Some((endpoint.instance.clone(), id));
         }
-        self.post(&endpoint, line)
+        Ok(reply)
     }
 
-    fn post(&mut self, endpoint: &Endpoint, body: &str) -> Result<Option<Value>> {
+    /// Sends one message, and returns the answer with the session id the app gave, if it gave one.
+    fn post(&self, endpoint: &Endpoint, body: &str, session: Option<&str>) -> Result<(Option<Value>, Option<String>)> {
         let mut request = self.http.post(&endpoint.url).header("Content-Type", "application/json");
-        if let Some((_, id)) = &self.session {
+        if let Some(id) = session {
             request = request.header(SESSION, id);
         }
         // Nothing answering there is an app that was closed without saying so.
         let mut response = request.send(body).map_err(|_| anyhow::anyhow!(NOT_OPEN))?;
-        if let Some(id) = response.headers().get(SESSION).and_then(|id| id.to_str().ok()) {
-            self.session = Some((endpoint.instance.clone(), id.to_owned()));
-        }
-        match response.status().as_u16() {
+        let given = response.headers().get(SESSION).and_then(|id| id.to_str().ok()).map(str::to_owned);
+        let reply = match response.status().as_u16() {
             200 => {
                 let text = response.body_mut().with_config().limit(ANSWER_MAX).read_to_string()?;
-                Ok(Some(serde_json::from_str(&text).context("the Heyhand app gave an answer that is not JSON")?))
+                Some(serde_json::from_str(&text).context("the Heyhand app gave an answer that is not JSON")?)
             }
-            202 => Ok(None),
+            202 => None,
             // The secret is not this app's: the file is from another one.
             404 => bail!(NOT_OPEN),
             other => bail!("the Heyhand app answered with status {other}"),
-        }
+        };
+        Ok((reply, given))
     }
 
-    /// Ends the session, which gives back any remote computer the program was let onto.
-    pub fn close(&mut self) {
-        let (Some((instance, id)), Some(endpoint)) = (self.session.take(), read(&self.file)) else { return };
+    /// Ends the session, which gives back any remote computer the program was
+    /// let onto, and ends a request for one that is still waiting.
+    pub fn close(&self) {
+        let session = self.told().session.take();
+        let (Some((instance, id)), Some(endpoint)) = (session, read(&self.file)) else { return };
         if instance == endpoint.instance {
             let _ = self.http.delete(&endpoint.url).header(SESSION, &id).call();
         }
     }
 }
 
+fn is_hello(line: &str) -> bool {
+    serde_json::from_str::<Value>(line)
+        .is_ok_and(|message| message.get("method").and_then(Value::as_str) == Some("initialize"))
+}
+
 /// Serves MCP on stdin and stdout until stdin closes, by way of the app whose folder is `dir`.
+///
+/// A message does not wait for the one before it: a request the user has not
+/// answered yet must not hold up what the program sends meanwhile.
 pub fn serve(dir: &Path) -> Result<()> {
-    let mut bridge = Bridge::new(dir);
-    let stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
-    let served = || -> Result<()> {
-        for line in stdin.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Some(reply) = bridge.answer(&line) {
-                writeln!(stdout, "{reply}")?;
-                stdout.flush()?;
-            }
-        }
-        Ok(())
+    let bridge = Arc::new(Bridge::new(dir));
+    let say = |reply: Value| -> std::io::Result<()> {
+        let mut stdout = std::io::stdout().lock();
+        writeln!(stdout, "{reply}")?;
+        stdout.flush()
     };
-    let result = served();
+    let mut result = Ok(());
+    for line in std::io::stdin().lock().lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(error) => {
+                result = Err(error.into());
+                break;
+            }
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        // The hello comes first and alone, so everything after is in its session.
+        if is_hello(&line) {
+            if let Some(reply) = bridge.answer(&line) {
+                if let Err(error) = say(reply) {
+                    result = Err(error.into());
+                    break;
+                }
+            }
+            continue;
+        }
+        let bridge = bridge.clone();
+        std::thread::spawn(move || {
+            if let Some(reply) = bridge.answer(&line) {
+                // The program may be gone by now: then there is nobody to tell.
+                let _ = say(reply);
+            }
+        });
+    }
+    // The program closed its end. What still waits for an answer is not waited for.
     bridge.close();
     result
 }
@@ -188,7 +239,6 @@ mod tests {
     use serde_json::json;
     use std::io::Read;
     use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
 
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("heyhand-bridge-{name}-{}", std::process::id()));
@@ -244,7 +294,7 @@ mod tests {
     #[test]
     fn without_the_app_it_still_answers_and_says_to_open_it() {
         let dir = folder("closed");
-        let mut bridge = Bridge::new(&dir);
+        let bridge = Bridge::new(&dir);
         let hello = bridge.answer(HELLO).unwrap();
         assert_eq!(hello["result"]["serverInfo"]["name"], "heyhand");
         let tools = bridge.answer(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#).unwrap();
@@ -259,7 +309,7 @@ mod tests {
     fn every_message_goes_to_the_app_in_one_session() {
         let dir = folder("open");
         let (published, seen) = app(&dir, "first");
-        let mut bridge = Bridge::new(&dir);
+        let bridge = Bridge::new(&dir);
         assert_eq!(bridge.answer(HELLO).unwrap()["result"]["from"], "app");
         assert_eq!(bridge.answer(CALL).unwrap()["result"]["from"], "app");
         bridge.close();
@@ -275,7 +325,7 @@ mod tests {
     fn an_app_started_since_is_told_who_is_calling_again() {
         let dir = folder("restarted");
         let (first, _) = app(&dir, "first");
-        let mut bridge = Bridge::new(&dir);
+        let bridge = Bridge::new(&dir);
         bridge.answer(HELLO).unwrap();
         // The app closes, and a tool call finds nobody.
         drop(first);
