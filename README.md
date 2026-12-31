@@ -293,6 +293,58 @@ converts every point to the remote display.
 
 `heyhand-cli do <tool> '<json input>'` runs any of them by hand.
 
+## Updates
+
+Both apps look for a newer release when they start and every six hours after,
+at the project's GitHub releases. When there is one, the window says so and
+offers **Install and restart**. The version at the foot of the window opens a
+small menu to look right now and to choose **Install updates automatically**,
+which is off at first.
+
+- An update is installed only if the release's manifest is signed with the
+  release key the app was built with, the download has the size and SHA-256
+  the manifest gives, the version is higher than the one running, and the new
+  build starts on this computer. Otherwise the app stays as it is and says why.
+- The agent is never replaced while a controller is at work on its computer,
+  that is within five minutes of the controller's last action. With automatic
+  updates on, it waits for that. A connected app sees a short break and
+  connects again by itself, with the same pairing.
+- The app does not install by itself within five minutes of the AI's last call.
+- An agent nobody looks at updates only if automatic updates are on there.
+- On macOS the whole `.app` is replaced, so the app has to run from a folder
+  you can write to, such as Applications. On Windows and Linux the executable
+  is replaced where it is.
+- A build made without a release key (`crates/heyhand-update/release-key.txt`
+  is empty) does not update itself; its menu says so.
+
+### Publishing a release
+
+Once, make the release key. Its secret half signs every release: keep it
+outside the source tree and keep a copy somewhere safe, because copies already
+installed accept nothing else.
+
+```sh
+cargo run -p heyhand-release -- keygen --out ~/heyhand-release.key
+# put the line it prints into crates/heyhand-update/release-key.txt and commit that
+```
+
+For each release, raise `version` in `Cargo.toml`, build the two apps for each
+system and name the files `heyhand-PRODUCT-OS-ARCH`: `.exe` on Windows, and on
+macOS the signed and notarized app zipped with
+`ditto -c -k --keepParent "Heyhand Agent.app" heyhand-agent-macos-aarch64.zip`.
+Then describe and sign them:
+
+```sh
+cargo run -p heyhand-release -- manifest --key ~/heyhand-release.key --version 0.2.0 \
+  --notes 'What is new' --out dist dist/heyhand-*
+```
+
+Upload the builds together with `dist/heyhand-update.json` and
+`dist/heyhand-update.json.sig` to the GitHub release tagged `v0.2.0`. Apps find
+it as the latest release. To try a release before publishing, serve the same
+files anywhere and start an app with `HEYHAND_UPDATE_URL` set to that address;
+the signature is checked all the same.
+
 ## Safety
 
 An agent with a mouse and keyboard can do whatever the remote user can. What
@@ -316,6 +368,8 @@ misdirect it.
 | `crates/heyhand-cli` | the tool layer, the MCP server, the Claude agent and the CLI |
 | `crates/heyhand-app` | the desktop app: connection, MCP over HTTP, live mirror |
 | `crates/heyhand-ui` | the look the two apps share |
+| `crates/heyhand-update` | finding, checking and installing a newer release |
+| `tools/heyhand-release` | makes the release key and signs a release's manifest |
 | `assets/`, `tools/brand-assets` | the brand kit, the font, and the tool that makes the icons |
 | `docker/`, `scripts/desktop` | the throwaway test desktop |
 | `scripts/build-windows` | builds the Windows agent from Linux |

@@ -51,6 +51,7 @@ struct Args {
 }
 
 fn main() {
+    heyhand_update::answer_self_check(heyhand_update::Product::App);
     // Without a console a crash would leave no trace: keep it in a file.
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -86,6 +87,9 @@ fn run() -> Result<()> {
     };
     std::fs::create_dir_all(&config_dir).with_context(|| format!("cannot create {}", config_dir.display()))?;
 
+    // Right after an update the copy before may still be letting go of the MCP port.
+    heyhand_update::settle(&config_dir);
+
     let mut devices = Devices::load(&config_dir.join("devices.json"), &config_dir.join("remote"));
     let given = args.connect.as_deref().map(Pairing::parse).transpose()?.map(|pairing| devices.add(pairing));
     // What was connected when the app closed is connected again, and so is the one asked for.
@@ -111,8 +115,13 @@ fn run() -> Result<()> {
         "heyhand",
         options,
         Box::new(move |cc| {
+            let (ctx, used) = (cc.egui_ctx.clone(), devices.clone());
+            // An update does not install itself in the middle of the AI's work.
+            let (busy, repaint) = (move || lock(&used).ai_at_work(), move || ctx.request_repaint());
+            let updater = heyhand_update::Updater::start(heyhand_update::Product::App, &config_dir, busy, repaint);
             Ok(Box::new(App {
                 brand: Brand::install(&cc.egui_ctx),
+                updater,
                 devices,
                 to_connect,
                 selected,
@@ -139,6 +148,8 @@ const DEVICES_HEIGHT: f32 = 196.0;
 
 struct App {
     brand: Brand,
+    /// Looks for newer versions of the app.
+    updater: heyhand_update::Updater,
     /// The remote computers, shared with the MCP server.
     devices: devices::Shared,
     /// Those to connect as soon as the window is up.
@@ -478,7 +489,14 @@ impl App {
         egui::Panel::bottom("side-foot")
             .frame(egui::Frame::new().inner_margin(egui::Margin { left: 2, right: 2, top: 6, bottom: 0 }))
             .show_separator_line(false)
-            .show(ui, heyhand_ui::site);
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    heyhand_ui::site(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        heyhand_ui::version(ui, &self.updater)
+                    });
+                });
+            });
         egui::CentralPanel::default().frame(egui::Frame::new()).show(ui, |ui| {
             heyhand_ui::column(ui, |ui, bottom| {
                 ui.spacing_mut().item_spacing.y = 12.0;
@@ -487,6 +505,7 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), heyhand_ui::by_neurlap);
                 });
                 ui.add_space(2.0);
+                heyhand_ui::update_notice(ui, &self.updater, None);
                 self.remote(ui);
                 self.mcp(ui);
                 self.activity(ui, bottom);

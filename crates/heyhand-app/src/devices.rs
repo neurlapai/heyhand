@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 
 /// The most characters a name may have.
 const NAME_MAX: usize = 40;
+/// How long after the AI's last call it still counts as at work.
+const AT_WORK: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 pub struct Device {
     /// Stays the same while the app runs, whatever happens to the list.
@@ -103,6 +105,12 @@ impl Devices {
 
     fn find_mut(&mut self, id: u64) -> Option<&mut Device> {
         self.list.iter_mut().find(|d| d.id == id)
+    }
+
+    /// Whether the AI used one of the devices in the last few minutes.
+    pub fn ai_at_work(&self) -> bool {
+        let lately = |device: &Device| lock(&device.view).log.back().is_some_and(|line| line.at.elapsed() < AT_WORK);
+        self.list.iter().any(lately)
     }
 
     pub fn view(&self, id: u64) -> Option<SharedView> {
