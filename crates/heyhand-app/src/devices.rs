@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 
 /// The most characters a name may have.
 const NAME_MAX: usize = 40;
+/// How long after the AI's last call it still counts as at work.
+const AT_WORK: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 pub struct Device {
     /// Stays the same while the app runs, whatever happens to the list.
@@ -68,12 +70,22 @@ impl Devices {
                 for entry in entries {
                     let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_owned);
                     let Some(pairing) = text("link").and_then(|link| Pairing::parse(&link).ok()) else { continue };
-                    let id = devices.add(pairing);
-                    if let Some(device) = devices.find_mut(id) {
-                        device.name = text("name").and_then(|name| tidy(&name));
-                        device.seen = text("seen").and_then(|name| tidy(&name));
-                        device.wanted = entry.get("connect").and_then(Value::as_bool).unwrap_or(false);
+                    // Put in the list directly: `add` would write the file back before
+                    // the rest of this entry, and of those after it, is read.
+                    if devices.at(&pairing.host, pairing.port).is_some() {
+                        continue;
                     }
+                    let id = devices.next_id;
+                    devices.next_id += 1;
+                    devices.list.push(Device {
+                        id,
+                        pairing,
+                        name: text("name").and_then(|name| tidy(&name)),
+                        seen: text("seen").and_then(|name| tidy(&name)),
+                        wanted: entry.get("connect").and_then(Value::as_bool).unwrap_or(false),
+                        view: Arc::new(Mutex::new(View::new())),
+                        session: None,
+                    });
                 }
             }
             None => {
@@ -103,6 +115,12 @@ impl Devices {
 
     fn find_mut(&mut self, id: u64) -> Option<&mut Device> {
         self.list.iter_mut().find(|d| d.id == id)
+    }
+
+    /// Whether the AI used one of the devices in the last few minutes.
+    pub fn ai_at_work(&self) -> bool {
+        let lately = |device: &Device| lock(&device.view).log.back().is_some_and(|line| line.at.elapsed() < AT_WORK);
+        self.list.iter().any(lately)
     }
 
     pub fn view(&self, id: u64) -> Option<SharedView> {
@@ -362,6 +380,9 @@ mod tests {
         let again = Devices::load(&list.file, Path::new("/nonexistent"));
         assert_eq!(again.labels(), ["Den"]);
         assert!(again.wanted().is_empty(), "never connected, so not connected at start");
+        // Reading the list does not wear it away: a third run finds the same.
+        let third = Devices::load(&list.file, Path::new("/nonexistent"));
+        assert_eq!(third.labels(), again.labels());
 
         let fresh = devices("former");
         let former = fresh.file.with_file_name("remote");

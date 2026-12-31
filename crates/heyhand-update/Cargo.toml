@@ -1,0 +1,15 @@
+[package]
+name = "heyhand-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lets the two Heyhand apps find a newer release, check that it is genuine and replace themselves with it"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+aws-lc-rs = "1"
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }

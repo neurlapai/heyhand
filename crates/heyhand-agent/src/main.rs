@@ -38,6 +38,8 @@ struct Activity {
     /// One entry per open connection.
     peers: Vec<String>,
     log: VecDeque<Line>,
+    /// When a controller last did something other than look.
+    acted: Option<Instant>,
     /// The window, once it exists, to wake it when something happens.
     ctx: Option<egui::Context>,
     /// The indicator on the screen itself.
@@ -55,6 +57,11 @@ impl Activity {
     /// Whether any connection from the same computer as `peer` is open.
     fn has(&self, peer: &str) -> bool {
         self.peers.iter().any(|p| computer(p) == computer(peer))
+    }
+
+    /// Whether a controller is at work here: connected, and it did something in the last few minutes.
+    fn in_use(&self) -> bool {
+        !self.peers.is_empty() && self.acted.is_some_and(|at| at.elapsed() < IN_USE)
     }
 
     /// The computers connected now, each once.
@@ -86,12 +93,17 @@ impl Activity {
                     self.note(format!("{} disconnected", computer(&peer)), false);
                 }
             }
-            Event::Action { summary, watching, pressing, .. } => {
+            Event::Action { summary, watching, studying, pressing, .. } => {
+                // A screenshot the AI asked for is the AI at work, even if it only looks.
+                if studying {
+                    self.acted = Some(Instant::now());
+                }
                 if pressing {
                     self.overlay.pressed();
                 }
                 // The other side looks at the screen many times a second.
                 if !watching {
+                    self.acted = Some(Instant::now());
                     self.note(summary, false);
                 }
             }
@@ -129,6 +141,9 @@ fn named(computers: &[String]) -> String {
         [one, rest @ ..] => format!("{one} and {} more", rest.len()),
     }
 }
+
+/// How long after a controller's last action the computer still counts as in use.
+const IN_USE: Duration = Duration::from_secs(5 * 60);
 
 fn lock(activity: &Mutex<Activity>) -> MutexGuard<'_, Activity> {
     activity.lock().unwrap_or_else(|e| e.into_inner())
@@ -195,7 +210,13 @@ fn log_panics() {
 }
 
 fn main() {
+    heyhand_update::answer_self_check(heyhand_update::Product::Agent);
     log_panics();
+    // Right after an update the copy before may still be letting go of the port.
+    let state_dir = heyhand_host::default_state_dir().ok();
+    if let Some(dir) = &state_dir {
+        heyhand_update::settle(dir);
+    }
     let activity = Arc::new(Mutex::new(Activity::default()));
     let overlay = Overlay::start();
     lock(&activity).overlay = overlay.clone();
@@ -213,8 +234,15 @@ fn main() {
         "heyhand-agent",
         options,
         Box::new(move |cc| {
+            let (ctx, used) = (cc.egui_ctx.clone(), activity.clone());
+            let updater = state_dir.map(|dir| {
+                // The agent is never replaced under a controller that is at work.
+                let (busy, repaint) = (move || lock(&used).in_use(), move || ctx.request_repaint());
+                heyhand_update::Updater::start(heyhand_update::Product::Agent, &dir, busy, repaint)
+            });
             Ok(Box::new(App {
                 brand: Brand::install(&cc.egui_ctx),
+                updater,
                 server,
                 activity,
                 overlay,
@@ -247,6 +275,8 @@ fn complain(message: &str) {
 
 struct App {
     brand: Brand,
+    /// Looks for newer versions. `None` if the agent has no folder of its own to keep the choice in.
+    updater: Option<heyhand_update::Updater>,
     /// The running server, or why it could not start.
     server: Result<Arc<Server>, String>,
     activity: Arc<Mutex<Activity>>,
@@ -459,7 +489,12 @@ impl App {
                 self.quitting = true;
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), heyhand_ui::site);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                heyhand_ui::site(ui);
+                if let Some(updater) = &self.updater {
+                    heyhand_ui::version(ui, updater);
+                }
+            });
         });
     }
 }
@@ -486,6 +521,12 @@ impl eframe::App for App {
                 });
                 ui.add_space(2.0);
                 self.status(ui);
+                if let Some(updater) = &self.updater {
+                    let in_use = lock(&self.activity).in_use();
+                    let hold = in_use
+                        .then_some("It can be installed once this computer has been left alone for a few minutes.");
+                    heyhand_ui::update_notice(ui, updater, hold);
+                }
                 match self.server.as_ref().err().cloned() {
                     Some(error) => self.failure(ui, error),
                     None => self.pairing(ui),
@@ -524,6 +565,7 @@ mod tests {
             what: String::new(),
             summary: summary.into(),
             watching,
+            studying: false,
             pressing: false,
         };
         activity.on_event(action("Look at the screen", true));

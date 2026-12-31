@@ -324,6 +324,79 @@ pub fn site(ui: &mut Ui) {
     ui.hyperlink_to(text(SITE, Weight::SemiBold, 12.0).color(FAINT), format!("https://{SITE}"));
 }
 
+/// The version, for the foot of a window. A click on it opens what there is to
+/// say and to choose about updates.
+pub fn version(ui: &mut Ui, updater: &heyhand_update::Updater) {
+    use heyhand_update::Stage;
+    let status = updater.status();
+    let label = text(format!("v{}", heyhand_update::VERSION), Weight::SemiBold, 12.0).color(FAINT);
+    ui.menu_button(label, |ui| {
+        ui.set_max_width(260.0);
+        let (color, words) = match &status.stage {
+            Stage::Off => (MUTED, "This build does not update itself.".to_owned()),
+            Stage::Idle => (MUTED, "Heyhand looks for updates by itself.".to_owned()),
+            Stage::Checking => (MUTED, "Looking for updates…".to_owned()),
+            Stage::Current => (MUTED, "This is the newest version.".to_owned()),
+            Stage::Available | Stage::Downloading(_) => {
+                (TEXT, format!("Version {} is available.", status.version.as_deref().unwrap_or_default()))
+            }
+            Stage::Failed(error) => (RED, error.clone()),
+        };
+        ui.add(egui::Label::new(RichText::new(words).size(13.0).color(color)).wrap());
+        if status.stage == Stage::Off {
+            return;
+        }
+        let busy = matches!(status.stage, Stage::Checking | Stage::Downloading(_));
+        if ui.add_enabled(!busy, egui::Button::new("Look for updates now")).clicked() {
+            updater.check();
+        }
+        let mut auto = status.auto;
+        if ui.checkbox(&mut auto, "Install updates automatically").clicked() {
+            updater.set_auto(auto);
+        }
+    });
+}
+
+/// Says that a newer version is there, and offers to install it. Shows nothing
+/// when there is none. `hold` is why it cannot be installed right now, if it cannot.
+pub fn update_notice(ui: &mut Ui, updater: &heyhand_update::Updater, hold: Option<&str>) {
+    use heyhand_update::Stage;
+    let status = updater.status();
+    let Some(version) = status.version.as_deref() else { return };
+    if !matches!(status.stage, Stage::Available | Stage::Downloading(_) | Stage::Failed(_)) {
+        return;
+    }
+    card(ui, |ui| {
+        ui.label(text(format!("Version {version} is available"), Weight::Bold, 15.0));
+        let muted = |ui: &mut Ui, words: &str| {
+            ui.add(egui::Label::new(RichText::new(words).size(13.0).color(MUTED)).wrap());
+        };
+        if !status.notes.is_empty() {
+            muted(ui, &status.notes);
+        }
+        let wide = [ui.available_width(), 34.0];
+        match &status.stage {
+            Stage::Downloading(percent) => muted(ui, &format!("Downloading… {percent}%")),
+            stage => {
+                if let Stage::Failed(error) = stage {
+                    ui.add(egui::Label::new(RichText::new(error).size(13.0).color(RED)).wrap());
+                }
+                let again = matches!(stage, Stage::Failed(_));
+                let button = primary(if again { "Try again" } else { "Install and restart" });
+                let pressed = ui.add_enabled(hold.is_none(), |ui: &mut Ui| ui.add_sized(wide, button));
+                if pressed.on_disabled_hover_text(hold.unwrap_or_default()).clicked() {
+                    updater.install();
+                }
+                match hold {
+                    Some(why) if status.auto => muted(ui, &format!("{why} It installs by itself after that.")),
+                    Some(why) => muted(ui, why),
+                    None => {}
+                }
+            }
+        }
+    });
+}
+
 /// One line of what has happened, with its time before it.
 pub fn log_line(ui: &mut Ui, stamp: &str, line: &str, failed: bool) {
     ui.horizontal_top(|ui| {

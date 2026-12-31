@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/heyhand-core", "crates/heyhand-host", "crates/heyhand-agent", "crates/heyhand-cli", "crates/heyhand-app", "crates/heyhand-ui", "tools/brand-assets"]
+members = ["crates/heyhand-core", "crates/heyhand-host", "crates/heyhand-agent", "crates/heyhand-cli", "crates/heyhand-app", "crates/heyhand-ui", "crates/heyhand-update", "tools/brand-assets", "tools/heyhand-release"]
 
 [workspace.package]
 version = "0.1.0"
