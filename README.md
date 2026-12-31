@@ -51,12 +51,20 @@ and the Linux app a Windows agent.
   later starts ask nothing. The desktop shows its own sign that the screen is
   shared, with a button that stops it; the agent's window then offers **Share
   again**. It controls the one screen that was chosen.
-  Tested on GNOME 50, at 100% and 200% display scaling. KDE has the same
+  Tested on GNOME 50 running without a monitor in a container, at 100% and
+  200% display scaling; not yet on a real GNOME session. KDE has the same
   portal and is untested. Desktops without the RemoteDesktop portal (Sway,
   Hyprland) cannot be controlled, and the agent says so.
-  In a Wayland session the desktop presses only keys that the keyboard layout
-  in use has: text with other characters (an `é` on a US layout) is refused
-  with a message naming them, where X11 would type it.
+  In a Wayland session the desktop presses a key for a character only if the
+  keyboard layout that is active has it, and drops any other silently. The
+  agent therefore refuses text it cannot type, whole and with a message, where
+  X11 would type anything: characters no layout of the keyboard has (an `é`
+  with only a US layout), and characters of a layout that is not the active
+  one (Latin letters while Arabic is active), for which the message says to
+  switch the layout, which the AI can do with `super+space`. Which layout is
+  active is known on GNOME only; elsewhere, with several layouts, characters
+  of the inactive ones are dropped unnoticed. Shortcuts such as `ctrl+c` are
+  pressed by the place of their key and work whichever layout is active.
   `heyhand-host --x11` uses X11 in a Wayland session instead, which reaches
   XWayland applications only.
 

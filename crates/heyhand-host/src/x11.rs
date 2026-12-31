@@ -84,23 +84,6 @@ impl Keymap {
     }
 }
 
-/// Every keysym of the keyboard layout the X server has now, or `None` if no X server answers.
-pub fn layout() -> Option<std::collections::HashSet<u32>> {
-    let (conn, _) = x11rb::connect(None).ok()?;
-    let setup = conn.setup();
-    let count = setup.max_keycode - setup.min_keycode + 1;
-    let reply = conn.get_keyboard_mapping(setup.min_keycode, count).ok()?.reply().ok()?;
-    let mut keysyms: std::collections::HashSet<u32> = reply.keysyms.into_iter().filter(|keysym| *keysym != 0).collect();
-    // A key that lists only a lowercase letter also gives its capital.
-    let capitals: Vec<u32> = keysyms
-        .iter()
-        .filter_map(|keysym| char::from_u32(*keysym).filter(|c| c.is_ascii_lowercase()))
-        .map(|c| c.to_ascii_uppercase() as u32)
-        .collect();
-    keysyms.extend(capitals);
-    Some(keysyms)
-}
-
 impl X11 {
     pub const NAME: &'static str = "x11";
 

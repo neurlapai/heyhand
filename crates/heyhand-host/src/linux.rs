@@ -16,7 +16,7 @@ pub enum Linux {
 /// Modifier keys held down around an action.
 enum Held {
     X11(x11::Held),
-    Wayland(Vec<u32>),
+    Wayland(Vec<crate::wayland::Press>),
 }
 
 /// Calls the same method on whichever desktop this is.
@@ -96,6 +96,14 @@ impl Linux {
 
     pub fn type_text(&mut self, text: &str) -> Result<()> {
         each!(self, d => d.type_text(text))
+    }
+
+    /// Fails if `text` cannot be typed, with nothing typed yet. X11 types anything.
+    pub fn check_text(&mut self, text: &str) -> Result<()> {
+        match self {
+            Self::X11(_) => Ok(()),
+            Self::Wayland(wayland) => wayland.check_text(text),
+        }
     }
 
     pub fn key_combo(&mut self, combo: &str, repeat: u32) -> Result<()> {

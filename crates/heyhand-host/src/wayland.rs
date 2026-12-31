@@ -11,6 +11,7 @@
 
 use crate::arrow::draw_arrow;
 use crate::keys;
+use crate::layout::{self, Found, Layouts};
 use anyhow::{anyhow, bail, Context, Result};
 use ashpd::desktop::remote_desktop::{Axis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
@@ -33,6 +34,9 @@ const CLICK_GAP: Duration = Duration::from_millis(40);
 const KEY_GAP: Duration = Duration::from_millis(4);
 /// How long programs get to notice the keyboard the desktop makes for the first key.
 const KEYBOARD_START: Duration = Duration::from_millis(250);
+/// How long what was read of the keyboard is believed.
+const LAYOUT_FRESH: Duration = Duration::from_secs(1);
+const SHIFT_R: u32 = 0xffe2;
 const DRAG_STEPS: i32 = 12;
 const DRAG_STEP_GAP: Duration = Duration::from_millis(8);
 /// How long the person at the computer has to answer the desktop's question.
@@ -92,6 +96,39 @@ impl Screen {
     }
 }
 
+/// One key to press: by what it types, or by where it sits on the keyboard.
+#[derive(Clone, Copy)]
+pub enum Press {
+    Keysym(u32),
+    /// The key as the kernel numbers it.
+    Keycode(i32),
+}
+
+/// Says which characters cannot be pressed, and what would make them pressable.
+fn refuse(layouts: &Layouts, elsewhere: Vec<char>, nowhere: Vec<char>, nothing: &str) -> Result<()> {
+    let list = |mut chars: Vec<char>| {
+        chars.dedup();
+        chars.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(", ")
+    };
+    if !nowhere.is_empty() {
+        bail!(
+            "the keyboard of the remote computer has no key for {} in any of its layouts, and in a Wayland \
+             session only its keys can be pressed. {nothing}",
+            list(nowhere)
+        );
+    }
+    if !elsewhere.is_empty() {
+        let active = layouts.active_name().map(|name| format!(" ({name})")).unwrap_or_default();
+        bail!(
+            "the keyboard layout that is active on the remote computer{active} has no key for {}; another of \
+             its layouts has. Switch the layout there (on GNOME the key combination super+space does it) and \
+             try again. {nothing}",
+            list(elsewhere)
+        );
+    }
+    Ok(())
+}
+
 pub struct Wayland {
     portal: RemoteDesktop,
     session: Arc<Session<RemoteDesktop>>,
@@ -109,6 +146,8 @@ pub struct Wayland {
     moved: bool,
     /// Whether a key was sent yet.
     keyboard: bool,
+    /// The keyboard as last read, and when.
+    layouts: Option<(Instant, Option<Layouts>)>,
 }
 
 impl Wayland {
@@ -176,6 +215,7 @@ impl Wayland {
             acted: Cell::new(Instant::now()),
             moved: false,
             keyboard: false,
+            layouts: None,
         })
     }
 
@@ -332,61 +372,128 @@ impl Wayland {
     }
 
     /// Types text a character at a time. The desktop finds the key for each
-    /// character on the keyboard layout in use, and presses Shift where needed.
+    /// character on the keyboard layout that is active, and presses Shift
+    /// where needed.
     pub fn type_text(&mut self, text: &str) -> Result<()> {
-        let keysyms: Vec<u32> = text.chars().map(keys::keysym_for_char).collect();
-        self.on_layout(&keysyms)?;
-        text.chars().try_for_each(|c| {
-            let keysym = keys::keysym_for_char(c);
-            self.key(keysym, true)?;
-            self.key(keysym, false)?;
-            sleep(KEY_GAP);
-            Ok(())
-        })
+        self.for_text(text)?.into_iter().try_for_each(|keysym| self.tap(Press::Keysym(keysym)))
+    }
+
+    /// Fails if `text` cannot be typed, with nothing typed yet.
+    pub fn check_text(&mut self, text: &str) -> Result<()> {
+        self.for_text(text).map(drop)
     }
 
     /// Presses a combination: every key down in order, then up in reverse.
     pub fn key_combo(&mut self, combo: &str, repeat: u32) -> Result<()> {
-        let keysyms = keys::parse_combo(combo)?;
-        self.on_layout(&keysyms)?;
-        let (last, mods) = keysyms.split_last().ok_or_else(|| anyhow!("no key given"))?;
+        let presses = self.for_combo(combo)?;
+        let (last, mods) = presses.split_last().ok_or_else(|| anyhow!("no key given"))?;
         self.press(mods)?;
-        let pressed = (0..repeat).try_for_each(|_| {
-            self.key(*last, true)?;
-            self.key(*last, false)?;
-            sleep(KEY_GAP);
-            Ok(())
-        });
+        let pressed = (0..repeat).try_for_each(|_| self.tap(*last));
         self.release(mods);
         pressed
     }
 
     pub fn hold_combo(&mut self, combo: &str, duration: Duration) -> Result<()> {
-        let keysyms = keys::parse_combo(combo)?;
-        self.on_layout(&keysyms)?;
-        self.press(&keysyms)?;
+        let presses = self.for_combo(combo)?;
+        self.press(&presses)?;
         sleep(duration);
-        self.release(&keysyms);
+        self.release(&presses);
         Ok(())
     }
 
     /// Presses the keys of `modifiers`, to be let go with [`Self::release_modifiers`].
-    pub fn hold_modifiers(&mut self, modifiers: &str) -> Result<Vec<u32>> {
-        let keysyms = keys::parse_combo(modifiers)?;
-        self.on_layout(&keysyms)?;
-        self.press(&keysyms)?;
-        Ok(keysyms)
+    pub fn hold_modifiers(&mut self, modifiers: &str) -> Result<Vec<Press>> {
+        let presses = self.for_combo(modifiers)?;
+        self.press(&presses)?;
+        Ok(presses)
     }
 
-    pub fn release_modifiers(&mut self, held: Vec<u32>) {
+    pub fn release_modifiers(&mut self, held: Vec<Press>) {
         self.release(&held);
     }
 
+    /// The keyboard as it is now. It is read again after a moment, and after
+    /// any combination, which may be the one that switches the layout.
+    fn layouts(&mut self) -> Option<&Layouts> {
+        if self.layouts.as_ref().is_none_or(|(read, _)| read.elapsed() > LAYOUT_FRESH) {
+            self.layouts = Some((Instant::now(), Layouts::read()));
+        }
+        self.layouts.as_ref().and_then(|(_, layouts)| layouts.as_ref())
+    }
+
+    /// The keysyms that type `text`, as the keyboard names them. Fails if the
+    /// active layout lacks one of its characters: the desktop would drop
+    /// those without a word and the text would arrive with holes in it.
+    fn for_text(&mut self, text: &str) -> Result<Vec<u32>> {
+        let Some(layouts) = self.layouts() else {
+            // Nothing tells what the keyboard has: the keys are sent unchecked.
+            return Ok(text.chars().map(|c| layout::canonical(keys::keysym_for_char(c))).collect());
+        };
+        let (mut keysyms, mut elsewhere, mut nowhere) = (Vec::new(), Vec::new(), Vec::new());
+        for c in text.chars() {
+            match layouts.find(keys::keysym_for_char(c)) {
+                Found::Here(key) => keysyms.push(key.keysym),
+                Found::Elsewhere(_) => elsewhere.push(c),
+                Found::Nowhere => nowhere.push(c),
+            }
+        }
+        refuse(layouts, elsewhere, nowhere, "Nothing was typed")?;
+        Ok(keysyms)
+    }
+
+    /// How to press each key of a combination.
+    ///
+    /// A character pressed along with other keys is pressed by the place of
+    /// its key, as a person's finger would: a shortcut such as Ctrl+C then
+    /// works whichever layout is active, since programs match shortcuts by
+    /// that place. A character on its own is typed, like text.
+    fn for_combo(&mut self, combo: &str) -> Result<Vec<Press>> {
+        let keysyms = keys::parse_combo(combo)?;
+        // The combination may switch the layout: read the keyboard again afterwards.
+        let layouts = self.layouts.take().and_then(|(_, layouts)| layouts).or_else(Layouts::read);
+        let Some(layouts) = layouts else {
+            return Ok(keysyms.into_iter().map(|keysym| Press::Keysym(layout::canonical(keysym))).collect());
+        };
+        let alone = keysyms.len() == 1;
+        let mut shift = keysyms.iter().any(|keysym| matches!(*keysym, keys::SHIFT_L | SHIFT_R));
+        let (mut presses, mut elsewhere, mut nowhere) = (Vec::new(), Vec::new(), Vec::new());
+        for keysym in keysyms {
+            let Some(c) = keys::char_for_keysym(keysym) else {
+                presses.push(Press::Keysym(keysym));
+                continue;
+            };
+            match layouts.find(keysym) {
+                Found::Nowhere => nowhere.push(c),
+                Found::Elsewhere(_) if alone => elsewhere.push(c),
+                Found::Here(key) if alone => presses.push(Press::Keysym(key.keysym)),
+                Found::Here(key) | Found::Elsewhere(key) => match key.position {
+                    Some((keycode, shifted)) => {
+                        if shifted && !shift {
+                            shift = true;
+                            presses.push(Press::Keysym(keys::SHIFT_L));
+                        }
+                        presses.push(Press::Keycode(keycode));
+                    }
+                    None => presses.push(Press::Keysym(key.keysym)),
+                },
+            }
+        }
+        refuse(&layouts, elsewhere, nowhere, "Nothing was pressed")?;
+        Ok(presses)
+    }
+
+    fn tap(&mut self, press: Press) -> Result<()> {
+        self.key(press, true)?;
+        self.key(press, false)?;
+        sleep(KEY_GAP);
+        Ok(())
+    }
+
     /// Presses keys in order. If one fails, those already down are let go.
-    fn press(&mut self, keysyms: &[u32]) -> Result<()> {
-        for (i, keysym) in keysyms.iter().enumerate() {
-            if let Err(error) = self.key(*keysym, true) {
-                self.release(&keysyms[..i]);
+    fn press(&mut self, presses: &[Press]) -> Result<()> {
+        for (i, press) in presses.iter().enumerate() {
+            if let Err(error) = self.key(*press, true) {
+                self.release(&presses[..i]);
                 return Err(error);
             }
             sleep(KEY_GAP);
@@ -394,47 +501,32 @@ impl Wayland {
         Ok(())
     }
 
-    fn release(&mut self, keysyms: &[u32]) {
-        for keysym in keysyms.iter().rev() {
-            let _ = self.key(*keysym, false);
+    fn release(&mut self, presses: &[Press]) {
+        for press in presses.iter().rev() {
+            let _ = self.key(*press, false);
         }
     }
 
-    /// Refuses keys that the keyboard layout in use does not have. The desktop
-    /// presses a key only if the layout has it, and drops any other without a
-    /// word, so the text would arrive with holes in it. The layout is read
-    /// from the X server the desktop runs for older programs; where there is
-    /// none, the keys are sent unchecked.
-    fn on_layout(&self, keysyms: &[u32]) -> Result<()> {
-        let Some(layout) = crate::x11::layout() else { return Ok(()) };
-        let mut missing: Vec<String> = keysyms
-            .iter()
-            .filter(|keysym| !layout.contains(keysym))
-            .map(|keysym| {
-                keys::char_for_keysym(*keysym).map_or_else(|| format!("key {keysym:#x}"), |c| format!("{c:?}"))
-            })
-            .collect();
-        missing.dedup();
-        if missing.is_empty() {
-            return Ok(());
-        }
-        bail!(
-            "the keyboard layout of the remote computer has no key for {}, and in a Wayland session only keys \
-             of its layout can be pressed. Nothing was typed",
-            missing.join(", ")
-        )
-    }
-
-    fn key(&mut self, keysym: u32, down: bool) -> Result<()> {
+    fn key(&mut self, press: Press, down: bool) -> Result<()> {
         if !self.keyboard {
             // The desktop makes its keyboard on the first key, and programs
             // miss what is typed before they have heard of it.
             self.keyboard = true;
-            self.key(keys::SHIFT_L, true)?;
-            self.key(keys::SHIFT_L, false)?;
+            self.key(Press::Keysym(keys::SHIFT_L), true)?;
+            self.key(Press::Keysym(keys::SHIFT_L), false)?;
             sleep(KEYBOARD_START);
         }
-        self.send(self.portal.notify_keyboard_keysym(&self.session, keysym as i32, state(down), Default::default()))
+        match press {
+            Press::Keysym(keysym) => self.send(self.portal.notify_keyboard_keysym(
+                &self.session,
+                keysym as i32,
+                state(down),
+                Default::default(),
+            )),
+            Press::Keycode(keycode) => {
+                self.send(self.portal.notify_keyboard_keycode(&self.session, keycode, state(down), Default::default()))
+            }
+        }
     }
 
     /// Tells why the screen is no longer shared, once it is not.
@@ -623,35 +715,36 @@ fn watch(fd: OwnedFd, node: u32, screen: &Arc<Screen>, stopped: pw::channel::Rec
             }
         })
         .process(move |stream, _| {
-            // Only the newest picture matters: the ones before it are handed back unread.
-            let mut newest = None;
-            while let Some(buffer) = stream.dequeue_buffer() {
-                newest = Some(buffer);
-            }
-            let Some(mut buffer) = newest else { return };
-            let pointer = buffer
-                .find_meta::<spa::buffer::meta::MetaCursor>()
-                .filter(|cursor| cursor.is_valid())
-                .map(|cursor| (cursor.position().x, cursor.position().y));
-            let mut shot = on_frame.lock();
-            if pointer.is_some() {
-                shot.pointer = pointer;
-            }
-            // A buffer without pixels says only that the pointer moved.
-            if let Some(data) = buffer.datas_mut().first_mut() {
+            // Every waiting buffer is read: one that says only where the
+            // pointer went may follow one that carries a picture.
+            let mut news = false;
+            while let Some(mut buffer) = stream.dequeue_buffer() {
+                let pointer = buffer
+                    .find_meta::<spa::buffer::meta::MetaCursor>()
+                    .filter(|cursor| cursor.is_valid())
+                    .map(|cursor| (cursor.position().x, cursor.position().y));
+                let mut shot = on_frame.lock();
+                if pointer.is_some() {
+                    shot.pointer = pointer;
+                }
+                let Some(data) = buffer.datas_mut().first_mut() else { continue };
                 let (size, offset, stride) =
                     (data.chunk().size() as usize, data.chunk().offset() as usize, data.chunk().stride());
                 let needed = shot.height as usize * stride.max(0) as usize;
-                if let (true, Some(bytes)) = (size > 0 && stride > 0 && needed > 0, data.data()) {
-                    if let Some(picture) = bytes.get(offset..offset + needed.min(size)).filter(|p| p.len() == needed) {
-                        shot.stride = stride as usize;
-                        shot.pixels.clear();
-                        shot.pixels.extend_from_slice(picture);
-                    }
+                if size == 0 || stride <= 0 || needed == 0 {
+                    continue;
                 }
+                let Some(bytes) = data.data() else { continue };
+                if let Some(picture) = bytes.get(offset..offset + needed.min(size)).filter(|p| p.len() == needed) {
+                    shot.stride = stride as usize;
+                    shot.pixels.clear();
+                    shot.pixels.extend_from_slice(picture);
+                }
+                news = true;
             }
-            drop(shot);
-            on_frame.news.notify_all();
+            if news {
+                on_frame.news.notify_all();
+            }
         })
         .register()?;
 

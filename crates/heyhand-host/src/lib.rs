@@ -5,6 +5,8 @@
 mod arrow;
 mod keys;
 #[cfg(all(unix, not(target_os = "macos")))]
+mod layout;
+#[cfg(all(unix, not(target_os = "macos")))]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -598,6 +600,9 @@ fn run(shared: &Shared, request: Request) -> Result<(Response, Option<Vec<u8>>)>
     let desktop = &shared.desktop;
     match request {
         Request::Type { text } if text.chars().count() <= MAX_TEXT_CHARS => {
+            // Text is refused whole, before its first piece is on the screen.
+            #[cfg(all(unix, not(target_os = "macos")))]
+            lock(desktop).check_text(&text)?;
             let chars: Vec<char> = text.chars().collect();
             for piece in chars.chunks(TYPE_PIECE) {
                 if shared.paused.load(Ordering::Relaxed) {
