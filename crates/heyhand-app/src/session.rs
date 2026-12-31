@@ -176,7 +176,7 @@ impl Session {
         let mut seq = lock(&self.view).frame.as_ref().map_or(0, |f| f.seq);
         while !self.stop.load(Ordering::Relaxed) {
             let began = Instant::now();
-            let shot = conn.screenshot(None, Some((MIRROR_EDGE, MIRROR_EDGE)), true, ImageFormat::Jpeg)?;
+            let shot = conn.screenshot(None, Some((MIRROR_EDGE, MIRROR_EDGE)), true, ImageFormat::Jpeg, false)?;
             let format = match shot.format {
                 ImageFormat::Jpeg => image::ImageFormat::Jpeg,
                 ImageFormat::Png => image::ImageFormat::Png,

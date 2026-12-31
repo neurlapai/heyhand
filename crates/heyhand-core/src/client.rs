@@ -148,6 +148,7 @@ impl Connection {
         max_size: Option<(u32, u32)>,
         cursor: bool,
         format: ImageFormat,
+        plain: bool,
     ) -> Result<Screenshot> {
         let request = Request::Screenshot {
             region,
@@ -155,6 +156,7 @@ impl Connection {
             max_height: max_size.map(|s| s.1),
             cursor,
             format,
+            plain,
         };
         match self.call(&request)? {
             Response::Image { width, height, format, pointer } => {

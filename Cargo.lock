@@ -1856,13 +1856,17 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 name = "heyhand-agent"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "eframe",
  "embed-resource",
  "heyhand-core",
  "heyhand-host",
  "heyhand-ui",
+ "image",
+ "objc2 0.6.5",
  "windows-sys 0.59.0",
  "winit",
+ "x11rb",
 ]
 
 [[package]]

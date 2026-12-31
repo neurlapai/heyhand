@@ -5,6 +5,7 @@
 // No console window on Windows: everything is said in the app's own window.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod notice;
 mod overlay;
 
 use eframe::egui;
@@ -19,6 +20,7 @@ use std::time::{Duration, Instant};
 
 /// Lines of activity kept.
 const LOG_LINES: usize = 300;
+const TITLE: &str = "Heyhand Agent";
 const COPIED_NOTE: Duration = Duration::from_secs(2);
 /// How long the code stays uncovered after Show.
 const REVEAL: Duration = Duration::from_secs(30);
@@ -54,7 +56,19 @@ impl Activity {
         self.peers.iter().any(|p| computer(p) == computer(peer))
     }
 
+    /// The computers connected now, each once.
+    fn computers(&self) -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        for peer in &self.peers {
+            if !seen.iter().any(|c| c == computer(peer)) {
+                seen.push(computer(peer).to_owned());
+            }
+        }
+        seen
+    }
+
     fn on_event(&mut self, event: Event) {
+        let was_controlled = !self.peers.is_empty();
         match event {
             // A controlling app holds several connections: report the computer once.
             Event::Connected { peer } => {
@@ -88,8 +102,13 @@ impl Activity {
                 self.note(format!("Too many wrong codes: no code is accepted for {minutes} min"), true)
             }
         }
-        self.overlay.set_controlled(!self.peers.is_empty());
+        self.overlay.set_controllers(&named(&self.computers()));
         if let Some(ctx) = &self.ctx {
+            // The screen itself now says that it is controlled: the window
+            // gets out of the controller's way. Pressing the message brings it back.
+            if !was_controlled && !self.peers.is_empty() && self.overlay.shows_message() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
             ctx.request_repaint();
         }
     }
@@ -100,13 +119,66 @@ fn computer(peer: &str) -> &str {
     peer.rsplit_once(':').map_or(peer, |(address, _)| address).trim_matches(['[', ']'])
 }
 
+/// Several computers in the few words there is room for.
+fn named(computers: &[String]) -> String {
+    match computers {
+        [] => String::new(),
+        [one] => one.clone(),
+        [one, two] => format!("{one} and {two}"),
+        [one, rest @ ..] => format!("{one} and {} more", rest.len()),
+    }
+}
+
 fn lock(activity: &Mutex<Activity>) -> MutexGuard<'_, Activity> {
     activity.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn start(activity: &Arc<Mutex<Activity>>) -> Result<Server, String> {
-    let activity = activity.clone();
-    Server::start(Config::default(), move |event| lock(&activity).on_event(event)).map_err(|error| format!("{error:#}"))
+fn start(activity: &Arc<Mutex<Activity>>) -> Result<Arc<Server>, String> {
+    let events = activity.clone();
+    let server = Server::start(Config::default(), move |event| lock(&events).on_event(event))
+        .map(Arc::new)
+        .map_err(|error| format!("{error:#}"))?;
+    // The message on the screen has a button of its own for pausing, and
+    // pressing the rest of it brings this window back.
+    let overlay = lock(activity).overlay.clone();
+    let (pausing, paused, redraw, back) = (server.clone(), overlay.clone(), activity.clone(), activity.clone());
+    let hidden = overlay.clone();
+    server.around_plain_captures(move |before| hidden.conceal(before));
+    overlay.on_press(
+        move || {
+            let pause = !pausing.paused();
+            pausing.set_paused(pause);
+            paused.set_paused(pause);
+            if let Some(ctx) = &lock(&redraw).ctx {
+                ctx.request_repaint();
+            }
+        },
+        move || bring_back(lock(&back).ctx.as_ref()),
+    );
+    Ok(server)
+}
+
+/// Puts the agent's window in front again after it was minimized.
+fn bring_back(ctx: Option<&egui::Context>) {
+    // A minimized window may not be drawing, and then would not hear the
+    // request below: ask the system as well.
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE};
+        let title: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
+        let window = FindWindowW(std::ptr::null(), title.as_ptr());
+        if !window.is_null() {
+            ShowWindow(window, SW_RESTORE);
+            SetForegroundWindow(window);
+        }
+    }
+    #[cfg(not(windows))]
+    overlay::bring_back(TITLE);
+    if let Some(ctx) = ctx {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
 }
 
 /// Without a console a crash would leave no trace: keep it in a file.
@@ -128,7 +200,7 @@ fn main() {
     lock(&activity).overlay = overlay.clone();
     let server = start(&activity);
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Heyhand Agent")
+        .with_title(TITLE)
         .with_app_id("heyhand-agent")
         .with_inner_size([440.0, 680.0])
         .with_min_inner_size([380.0, 460.0]);
@@ -166,7 +238,7 @@ fn complain(message: &str) {
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
         let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let (text, title) = (wide(message), wide("Heyhand Agent"));
+        let (text, title) = (wide(message), wide(TITLE));
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
     }
 }
@@ -174,7 +246,7 @@ fn complain(message: &str) {
 struct App {
     brand: Brand,
     /// The running server, or why it could not start.
-    server: Result<Server, String>,
+    server: Result<Arc<Server>, String>,
     activity: Arc<Mutex<Activity>>,
     overlay: Overlay,
     started: Instant,
@@ -186,20 +258,8 @@ struct App {
 }
 
 impl App {
-    /// The computers connected now, each once.
-    fn computers(&self) -> Vec<String> {
-        let activity = lock(&self.activity);
-        let mut seen: Vec<String> = Vec::new();
-        for peer in &activity.peers {
-            if !seen.iter().any(|c| c == computer(peer)) {
-                seen.push(computer(peer).to_owned());
-            }
-        }
-        seen
-    }
-
     fn status(&self, ui: &mut egui::Ui) {
-        let computers = self.computers();
+        let computers = lock(&self.activity).computers();
         let (color, title, detail) = match &self.server {
             Err(_) => (RED, "The agent is not running", "Nobody can connect to this computer.".to_owned()),
             Ok(server) if server.paused() => {
@@ -233,7 +293,11 @@ impl App {
                     ui.add_space(4.0);
                     ui.colored_label(
                         AMBER,
-                        "This version of Windows cannot show the glow and pointer that mark a controlled screen.",
+                        if cfg!(windows) {
+                            "This version of Windows cannot show the glow and pointer that mark a controlled screen."
+                        } else {
+                            "This desktop cannot show the glow and pointer that mark a controlled screen."
+                        },
                     );
                 }
                 // The indicator reports a little after the connection is made.
