@@ -284,15 +284,16 @@ itself. The client hides the mirror until the remote user resumes control.
 ### Letting an AI on
 
 A connected computer is **Ready**, and no AI can use it yet. The AI first
-calls the `request_access` tool, and the app shows who is asking, for which
-computer and, if the AI said, what for. The window asks for your attention
-while a request waits.
+calls the `request_access` tool, and the app puts the request to you in a
+dialog: who is asking, for which computer and, if the AI said, what for. The
+window comes to the front for it, also from minimized, and the dialog stays
+until you answer.
 
 - **Allow** lets that AI use the computer. The remote computer starts showing
   that it is controlled, and by what.
-- **Always allow** does the same and stops asking for that computer: from then
-  on an AI that asks gets it at once. **Ask before AI access** in the
-  computer's menu turns the question back on.
+- **Don't ask again for this computer**, ticked before **Allow**, also stops
+  the asking for that computer: from then on an AI that asks gets it at once.
+  **Ask before AI access** in the computer's menu turns the question back on.
 - **Deny** refuses, and the AI is told that you declined.
 
 One AI has a computer at a time. A second one that asks while the first is at
@@ -312,8 +313,8 @@ program you gave it to can use, and your answer.
 
 A request waits for your answer for 45 seconds per call, because programs
 that run an AI give up on a tool after about a minute. After that the AI is
-told that you have not answered and asks again; the request stays in the
-window meanwhile.
+told that you have not answered and asks again; the dialog stays open
+meanwhile.
 
 ### Several remote computers
 
