@@ -9,6 +9,7 @@
 
 use crate::arrow::draw_arrow;
 use crate::keys;
+use crate::{Permission, PermissionKind};
 use anyhow::{anyhow, bail, Result};
 use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
@@ -40,16 +41,6 @@ extern "C" {
     fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
 }
 
-/// Something the person at this Mac has to allow in System Settings.
-pub struct Permission {
-    /// What it lets the agent do.
-    pub purpose: &'static str,
-    /// The list in Privacy & Security that the agent is turned on in.
-    pub list: &'static str,
-    /// Opens that list.
-    pub link: &'static str,
-}
-
 /// Whether macOS lets this program use the mouse and keyboard.
 fn may_post() -> bool {
     unsafe { CGPreflightPostEventAccess() || AXIsProcessTrusted() }
@@ -58,13 +49,17 @@ fn may_post() -> bool {
 /// macOS 27.3 moved programs that are not aids for disabled people out of
 /// the Accessibility list into one of their own.
 fn control_list() -> &'static str {
-    let version = std::process::Command::new("sw_vers").arg("-productVersion").output();
-    let version = version.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned()).unwrap_or_default();
-    let mut parts = version.split('.').map(|part| part.parse::<u32>().unwrap_or(0));
-    match (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) {
-        (major, minor) if major > 27 || (major == 27 && minor >= 3) => "System & App Protection Override",
-        _ => "Accessibility",
-    }
+    // The permissions view refreshes while open. Don't launch sw_vers every frame.
+    static NAME: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let version = std::process::Command::new("sw_vers").arg("-productVersion").output();
+        let version = version.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned()).unwrap_or_default();
+        let mut parts = version.split('.').map(|part| part.parse::<u32>().unwrap_or(0));
+        match (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) {
+            (major, minor) if major > 27 || (major == 27 && minor >= 3) => "System & App Protection Override",
+            _ => "Accessibility",
+        }
+    })
 }
 
 /// Pause between injected events, so applications see them as separate input.
@@ -103,6 +98,7 @@ pub fn missing_permissions() -> Vec<Permission> {
     let mut missing = Vec::new();
     if !unsafe { CGPreflightScreenCaptureAccess() } {
         missing.push(Permission {
+            kind: PermissionKind::Screen,
             purpose: "see the screen",
             list: "Screen & System Audio Recording",
             link: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
@@ -110,6 +106,7 @@ pub fn missing_permissions() -> Vec<Permission> {
     }
     if !may_post() {
         missing.push(Permission {
+            kind: PermissionKind::Input,
             purpose: "use the mouse and keyboard",
             list: control_list(),
             link: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",

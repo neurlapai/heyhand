@@ -11,6 +11,7 @@ mod password;
 
 use eframe::egui;
 use heyhand_host::{Config, Event, Server};
+use heyhand_host::{Permission, PermissionKind};
 use heyhand_ui::{
     caption, dialog, dialog_actions, primary, text, Brand, Gesture, Icon, Product, RowStyle, Weight, AMBER, CYAN,
     FAINT, GREEN, MUTED, RED, TEXT,
@@ -333,15 +334,64 @@ struct App {
     quitting: bool,
 }
 
+/// Show just the permissions still needed. Each row opens the matching pane.
+fn permissions(ui: &mut egui::Ui, brand: &Brand, missing: &[Permission]) {
+    if missing.is_empty() {
+        return;
+    }
+    for permission in missing {
+        let (icon, title) = match permission.kind {
+            PermissionKind::Screen => (Icon::Monitor, "View the screen"),
+            PermissionKind::Input => (Icon::Keyboard, "Use the mouse and keyboard"),
+        };
+        let mut label = egui::text::LayoutJob::default();
+        label.append(
+            &format!("{title}\n"),
+            0.,
+            egui::TextFormat::simple(egui::FontId::new(14., Weight::SemiBold.family()), TEXT),
+        );
+        label.append(
+            permission.list,
+            0.,
+            egui::TextFormat::simple(egui::FontId::new(12., Weight::Medium.family()), MUTED),
+        );
+        let button = egui::Button::new((brand.glyph(icon, 20., MUTED), egui::WidgetText::from(label)))
+            .right_text((text("Open", Weight::SemiBold, 13.).color(CYAN), brand.glyph(Icon::External, 15., CYAN)))
+            .frame_when_inactive(false)
+            .gap(9.)
+            .wrap();
+        let row = ui.add_sized([ui.available_width(), 50.], button).on_hover_cursor(egui::CursorIcon::PointingHand);
+        row.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                format!("Open {} to {}", permission.list, permission.purpose),
+            )
+        });
+        if row.clicked() {
+            let _ = std::process::Command::new("open").arg(permission.link).spawn();
+        }
+    }
+    ui.collapsing(text("Need help?", Weight::SemiBold, 13.).color(MUTED), |ui| {
+        let help = "If Heyhand Agent isn’t listed, click + to add it. If you’ve already enabled access, \
+                    quit and reopen the agent.";
+        ui.add(egui::Label::new(text(help, Weight::Medium, 13.).color(MUTED)).wrap());
+        if ui.add(brand.action(Icon::Refresh, "Request permissions again")).clicked() {
+            heyhand_host::ask_for_permissions();
+        }
+    });
+    ui.ctx().request_repaint_after(Duration::from_secs(2));
+}
+
 impl App {
-    fn status(&self, ui: &mut egui::Ui, controlled: bool, missing: &[heyhand_host::Permission]) {
+    fn status(&self, ui: &mut egui::Ui, controlled: bool, missing: &[Permission]) {
         let (color, title, detail) = match &self.server {
             Err(_) => (RED, "Agent unavailable", "Nobody can connect to this computer."),
             Ok(server) if server.paused() => {
                 (AMBER, "Control paused", "No one can control this computer or pair with it until you resume.")
             }
             Ok(_) if !missing.is_empty() => {
-                (AMBER, "Permissions needed", "Allow Heyhand Agent to see and control this Mac.")
+                (AMBER, "Permissions needed", "Turn on Heyhand Agent in Privacy & Security.")
             }
             Ok(_) if controlled => {
                 (GREEN, "Control active", "Connected computers can see your screen and use your mouse and keyboard.")
@@ -359,7 +409,7 @@ impl App {
         });
         ui.add(egui::Label::new(text(detail, Weight::Medium, 15.).color(MUTED)).wrap());
         if self.server.is_ok() {
-            self.permissions(ui, missing);
+            permissions(ui, &self.brand, missing);
         }
         if controlled {
             if self.overlay.failed() {
@@ -376,31 +426,6 @@ impl App {
             // The indicator reports a little after the connection is made.
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
-    }
-
-    /// What macOS has not allowed yet, with the way to allow it.
-    fn permissions(&self, ui: &mut egui::Ui, missing: &[heyhand_host::Permission]) {
-        if missing.is_empty() {
-            return;
-        }
-        ui.add_space(6.0);
-
-        for permission in missing {
-            let steps = format!(
-                "To let it {}, open {} in Privacy & Security and turn on Heyhand Agent. Add it with + if it is not listed.",
-                permission.purpose, permission.list
-            );
-            ui.add(egui::Label::new(steps).wrap());
-            // The name of a list can be long: the button takes the width.
-            if ui.add_sized([ui.available_width(), 36.0], primary(&format!("Open {}", permission.list))).clicked() {
-                let _ = std::process::Command::new("open").arg(permission.link).spawn();
-            }
-        }
-        if ui.add_sized([ui.available_width(), 34.0], egui::Button::new("Ask again")).clicked() {
-            heyhand_host::ask_for_permissions();
-        }
-        ui.label(egui::RichText::new("Then quit the agent and open it again.").size(13.0).color(MUTED));
-        ui.ctx().request_repaint_after(Duration::from_secs(2));
     }
 
     fn failure(&mut self, ui: &mut egui::Ui, error: String) {
@@ -704,8 +729,12 @@ impl App {
                     .show(ui, |ui| self.controls(ui, &server, controlled));
             }
         }
-        egui::CentralPanel::default().frame(edge(if compact { 12 } else { 25 } - top_padding, 4)).show(ui, |ui| {
+        // Leave a gutter between the floating scroll bar and the right edge of the controls.
+        let mut frame = edge(if compact { 12 } else { 25 } - top_padding, 4);
+        frame.inner_margin.right = 14;
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             heyhand_ui::column(ui, |ui, bottom| {
+                ui.set_max_width(ui.available_width() - 14.);
                 ui.horizontal(|ui| {
                     self.brand.logo(ui, Some("Agent"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -759,6 +788,47 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_rows_fit_the_smallest_window_and_clear_when_granted() {
+        let ctx = egui::Context::default();
+        let brand = Brand::install(&ctx, Product::Agent);
+        let required = [
+            Permission {
+                kind: PermissionKind::Screen,
+                purpose: "see the screen",
+                list: "Screen & System Audio Recording",
+                link: "",
+            },
+            Permission {
+                kind: PermissionKind::Input,
+                purpose: "use the mouse and keyboard",
+                list: "System & App Protection Override",
+                link: "",
+            },
+        ];
+        let width = 380. - 2. * 28.;
+        for missing in [&required[..], &required[1..], &required[0..1], &required[0..0]] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(width);
+                permissions(ui, &brand, missing);
+                assert!(ui.min_rect().width() <= width);
+                assert!(ui.min_rect().height() < 170.);
+            });
+            output.textures_delta.clear();
+            let mut labels = String::new();
+            for item in output.shapes {
+                if let egui::Shape::Text(shape) = item.shape {
+                    labels.push_str(shape.galley.text());
+                }
+            }
+            assert_eq!(labels.matches("Open").count(), missing.len());
+            for permission in &required {
+                assert_eq!(labels.contains(permission.list), missing.iter().any(|p| p.list == permission.list));
+            }
+            assert_eq!(labels.contains("Need help?"), !missing.is_empty());
+        }
+    }
 
     fn connected(peer: &str) -> Event {
         Event::Connected { peer: peer.into() }
