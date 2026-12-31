@@ -3,8 +3,8 @@
 
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
+use heyhand_cli::agent;
 use heyhand_cli::computer::{Computer, Output};
-use heyhand_cli::{agent, mcp};
 use heyhand_core::pairing::Pairing;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -64,8 +64,14 @@ enum Command {
     /// Pair with an agent using the address and code it shows, and print the
     /// pairing URL to use from then on.
     Pair { address: String, code: String },
-    /// Serve the remote computer's tools to an MCP client over stdio.
-    Mcp,
+    /// Serve the tools to an MCP client over stdio, by way of the Heyhand app
+    /// running on this computer. The app asks the user before an AI uses a
+    /// remote computer, and knows which there are: no pairing URL is used.
+    Mcp {
+        /// The folder of the app to go through, when it was started with one of its own.
+        #[arg(long, env = "HEYHAND_APP_CONFIG")]
+        config_dir: Option<PathBuf>,
+    },
     /// Run any tool by name with a JSON input, e.g. `heyhand-cli do scroll '{"scroll_direction":"down","scroll_amount":3}'`.
     Do {
         tool: String,
@@ -83,6 +89,11 @@ fn main() -> Result<()> {
         let (host, port) = heyhand_core::pairing::parse_address(address)?;
         println!("{}", heyhand_core::client::pair(&host, port, code)?.to_url());
         return Ok(());
+    }
+    if let Command::Mcp { config_dir } = &cli.command {
+        let dir = config_dir.clone().or_else(|| heyhand_core::config_dir("heyhand", &["farhand", "rcu-app"]));
+        let dir = dir.context("set --config-dir: none of XDG_CONFIG_HOME, APPDATA and HOME is set")?;
+        return heyhand_cli::bridge::serve(&dir);
     }
     let remote = cli.remote.ok_or_else(|| anyhow!("give the pairing URL with --remote or in HEYHAND_REMOTE"))?;
     let pairing = Pairing::parse(&remote)?;
@@ -119,7 +130,7 @@ fn main() -> Result<()> {
             ))?
         }
         Command::Pair { .. } => unreachable!("handled before connecting"),
-        Command::Mcp => mcp::serve(&pairing, cli.max_edge)?,
+        Command::Mcp { .. } => unreachable!("handled before connecting"),
         Command::Do { tool, input, output } => {
             let input: Value = serde_json::from_str(&input).context("the input is not JSON")?;
             run(&mut connect()?, &tool, &input, &output)?
