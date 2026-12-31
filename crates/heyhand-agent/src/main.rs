@@ -165,26 +165,39 @@ fn start(activity: &Arc<Mutex<Activity>>) -> Result<Arc<Server>, String> {
             let pause = !pausing.paused();
             pausing.set_paused(pause);
             paused.set_paused(pause);
-            if let Some(ctx) = &lock(&redraw).ctx {
+            // The window is taken out of the lock first: see `bring_back`.
+            let ctx = lock(&redraw).ctx.clone();
+            if let Some(ctx) = ctx {
                 ctx.request_repaint();
             }
         },
-        move || bring_back(lock(&back).ctx.as_ref()),
+        move || {
+            let ctx = lock(&back).ctx.clone();
+            bring_back(ctx.as_ref());
+        },
     );
     Ok(server)
 }
 
 /// Puts the agent's window in front again after it was minimized.
+///
+/// Never to be called while holding the lock on [`Activity`]: restoring the
+/// window makes it draw, drawing takes that lock, and the two would wait for
+/// each other for good.
 fn bring_back(ctx: Option<&egui::Context>) {
     // A minimized window may not be drawing, and then would not hear the
     // request below: ask the system as well.
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
+        };
         let title: Vec<u16> = TITLE.encode_utf16().chain([0]).collect();
         let window = FindWindowW(std::ptr::null(), title.as_ptr());
         if !window.is_null() {
-            ShowWindow(window, SW_RESTORE);
+            // Asked for without waiting: this runs on the thread that hears every
+            // mouse press on the system, which must never wait for a window.
+            ShowWindowAsync(window, SW_RESTORE);
             SetForegroundWindow(window);
         }
     }
