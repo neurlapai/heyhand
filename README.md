@@ -169,8 +169,9 @@ minimizes the window, since whoever controls the computer can reach it too;
 **Quit agent** stops the agent.
 
 While the computer is controlled, the agent marks its screen for whoever sits
-at it: a glow moves around the edges of the screen, and a coloured pointer
-follows the controller's pointer and ripples when it presses a button. Both go
+at it: a glow moves around the edges of the screen, and a pointer in the shape
+of the Heyhand symbol follows the controller's pointer and ripples when it
+presses a button. Both go
 when the controller disconnects or control is paused. When control begins, the
 agent's window minimizes and a message at the top of the screen says that the
 computer is being controlled and from which address; after a few seconds it

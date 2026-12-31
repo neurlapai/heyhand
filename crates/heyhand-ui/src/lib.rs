@@ -41,6 +41,9 @@ const CARD_RADIUS: u8 = 14;
 pub static JAKARTA: &[u8] = include_bytes!("../../../assets/fonts/PlusJakartaSans.ttf");
 /// The symbol as a PNG, for what is drawn outside a window.
 pub static SYMBOL: &[u8] = include_bytes!("../../../assets/brand/symbol.png");
+/// Where the symbol points when it stands for a mouse pointer: the outer
+/// edge of its top-left corner, as a fraction of the picture's width and height.
+pub const SYMBOL_TIP: (f32, f32) = (57.0 / 256.0, 24.0 / 256.0);
 // macOS draws an icon as it is given, and its own icons leave a margin around
 // the tile: without one ours would stand larger in the Dock than the rest.
 #[cfg(not(target_os = "macos"))]
@@ -113,6 +116,8 @@ pub fn icon(product: Product) -> Option<Arc<egui::IconData>> {
 /// What a window keeps of the brand once it is open.
 pub struct Brand {
     symbol: egui::TextureHandle,
+    /// The symbol's shape in plain white, to draw a rim around it.
+    shape: egui::TextureHandle,
 }
 
 impl Brand {
@@ -126,8 +131,35 @@ impl Brand {
         ctx.all_styles_mut(style);
         let image = image::load_from_memory(SYMBOL).expect("the symbol is a PNG made at build time").to_rgba8();
         let size = [image.width() as usize, image.height() as usize];
-        let image = egui::ColorImage::from_rgba_unmultiplied(size, &image);
-        Self { symbol: ctx.load_texture("symbol", image, egui::TextureOptions::LINEAR) }
+        let mut white = image.clone();
+        for pixel in white.pixels_mut() {
+            pixel.0 = [255, 255, 255, pixel.0[3]];
+        }
+        let texture = |name: &str, image: &image::RgbaImage| {
+            ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied(size, image), egui::TextureOptions::LINEAR)
+        };
+        Self { symbol: texture("symbol", &image), shape: texture("symbol-shape", &white) }
+    }
+
+    /// The symbol as a mouse pointer, `side` points wide and high, pointing at
+    /// `tip`. A white rim and a shadow keep it in view on a screen of any colour.
+    pub fn pointer(&self, painter: &egui::Painter, tip: egui::Pos2, side: f32) {
+        let corner = tip - Vec2::new(SYMBOL_TIP.0, SYMBOL_TIP.1) * side;
+        let rect = egui::Rect::from_min_size(corner, Vec2::splat(side));
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        let rim = (side / 16.0).max(1.5);
+        painter.image(
+            self.shape.id(),
+            rect.translate(Vec2::new(0.0, rim * 1.2)).expand(rim),
+            uv,
+            Color32::from_black_alpha(70),
+        );
+        // The shape again a little way off in every direction makes the rim.
+        for step in 0..12 {
+            let angle = step as f32 / 12.0 * std::f32::consts::TAU;
+            painter.image(self.shape.id(), rect.translate(Vec2::angled(angle) * rim), uv, Color32::WHITE);
+        }
+        painter.image(self.symbol.id(), rect, uv, Color32::WHITE);
     }
 
     /// The symbol, `side` points wide and high.
