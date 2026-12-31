@@ -99,8 +99,26 @@ pub enum Product {
     Agent,
 }
 
+/// Keep the native window and its controls. On macOS the app paints all
+/// the way to the top edge, with the title still available to the OS.
+pub fn viewport(product: Product, title: &str) -> egui::ViewportBuilder {
+    let mut window = egui::ViewportBuilder::default().with_title(title);
+    if let Some(icon) = icon(product) {
+        window = window.with_icon(icon);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        window = window
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
+            .with_titlebar_buttons_shown(true);
+    }
+    window
+}
+
 /// The icon for the window, taskbar and Dock.
-pub fn icon(product: Product) -> Option<Arc<egui::IconData>> {
+fn icon(product: Product) -> Option<Arc<egui::IconData>> {
     let png = match product {
         Product::App => APP_ICON,
         Product::Agent => AGENT_ICON,

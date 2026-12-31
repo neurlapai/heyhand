@@ -234,14 +234,10 @@ fn main() {
     if server.is_ok() {
         lock(&activity).note("Agent started".into(), false);
     }
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(TITLE)
+    let viewport = heyhand_ui::viewport(Product::Agent, TITLE)
         .with_app_id("heyhand-agent")
         .with_inner_size([440.0, 720.0])
         .with_min_inner_size([380.0, 460.0]);
-    if let Some(icon) = heyhand_ui::icon(Product::Agent) {
-        viewport = viewport.with_icon(icon);
-    }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     let result = eframe::run_native(
         "heyhand-agent",
@@ -670,7 +666,7 @@ impl App {
         });
     }
 
-    fn layout(&mut self, ui: &mut egui::Ui) {
+    fn layout(&mut self, ui: &mut egui::Ui, top_padding: i8) {
         let (computers, since, gesture) = {
             let activity = lock(&self.activity);
             (activity.computers(), activity.since, activity.gesture)
@@ -684,7 +680,6 @@ impl App {
         } else {
             self.password = Default::default();
         }
-        self.brand.background(ui);
         let edge = |top, bottom| egui::Frame::new().inner_margin(egui::Margin { left: 28, right: 28, top, bottom });
         egui::Panel::bottom("foot").frame(edge(6, 14)).show_separator_line(false).show(ui, |ui| self.foot(ui));
         // Keep the emergency controls visible at minimum height or with permission prompts.
@@ -698,7 +693,7 @@ impl App {
                     .show(ui, |ui| self.controls(ui, &server, controlled));
             }
         }
-        egui::CentralPanel::default().frame(edge(if compact { 12 } else { 25 }, 4)).show(ui, |ui| {
+        egui::CentralPanel::default().frame(edge(if compact { 12 } else { 25 } - top_padding, 4)).show(ui, |ui| {
             heyhand_ui::column(ui, |ui, bottom| {
                 ui.horizontal(|ui| {
                     self.brand.logo(ui, Some("Agent"));
@@ -736,7 +731,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         lock(&self.activity).ctx.get_or_insert_with(|| ctx.clone());
         // Closing the window would stop the agent, and whoever controls this
@@ -745,7 +740,8 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
-        self.layout(ui);
+        let top_padding = self.brand.background(ui, frame);
+        self.layout(ui, top_padding);
     }
 }
 

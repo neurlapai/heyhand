@@ -101,14 +101,10 @@ fn run() -> Result<()> {
     let token = mcp_token(&config_dir.join("mcp-token"))?;
     let mcp_url = http::start(args.mcp_port, &token, devices.clone())?;
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Heyhand")
+    let viewport = heyhand_ui::viewport(Product::App, "Heyhand")
         .with_app_id("heyhand")
         .with_inner_size([1320.0, 820.0])
         .with_min_inner_size([820.0, 520.0]);
-    if let Some(icon) = heyhand_ui::icon(Product::App) {
-        viewport = viewport.with_icon(icon);
-    }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(
         "heyhand",
@@ -780,22 +776,27 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         for id in std::mem::take(&mut self.to_connect) {
             let ctx = ui.ctx().clone();
             lock(&self.devices).connect(id, move || ctx.request_repaint());
         }
         self.finish_pairing(ui.ctx());
         lock(&self.devices).learn_names();
-        self.layout(ui);
+        let top_padding = self.brand.background(ui, frame);
+        self.layout(ui, top_padding);
     }
 }
 
 impl App {
-    fn layout(&mut self, ui: &mut egui::Ui) {
-        self.brand.background(ui);
+    fn layout(&mut self, ui: &mut egui::Ui, top_padding: i8) {
         if self.sidebar {
-            let side = egui::Frame::new().inner_margin(egui::Margin { left: 20, right: 14, top: 22, bottom: 18 });
+            let side = egui::Frame::new().inner_margin(egui::Margin {
+                left: 20,
+                right: 14,
+                top: 22 - top_padding,
+                bottom: 18,
+            });
             egui::Panel::left("side")
                 .frame(side)
                 .exact_size(SIDE_WIDTH)
@@ -804,7 +805,12 @@ impl App {
                 .show(ui, |ui| self.side(ui));
         }
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 14, right: 24, top: 12, bottom: 10 }))
+            .frame(egui::Frame::new().inner_margin(egui::Margin {
+                left: 14,
+                right: 24,
+                top: 12 - top_padding,
+                bottom: 10,
+            }))
             .show(ui, |ui| self.mirror(ui));
         self.add_dialog(ui.ctx());
     }
