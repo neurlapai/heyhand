@@ -103,14 +103,25 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Connects to watch: the agent is not told of anyone acting.
     pub fn connect(pairing: &Pairing) -> Result<Self> {
+        Self::connect_as(pairing, None)
+    }
+
+    /// Connects on behalf of `controller`, which the agent shows to the
+    /// person at the remote computer for as long as the connection is open.
+    pub fn connect_as(pairing: &Pairing, controller: Option<&str>) -> Result<Self> {
         let tcp = dial(&pairing.host, pairing.port)?;
 
         let config = crate::tls::client_config(pairing.fingerprint)?;
         let tls = ClientConnection::new(config, ServerName::try_from(TLS_SERVER_NAME)?.to_owned())?;
         let mut stream = StreamOwned::new(tls, tcp);
 
-        let hello = Request::Hello { version: PROTOCOL_VERSION, token: pairing.token.clone() };
+        let hello = Request::Hello {
+            version: PROTOCOL_VERSION,
+            token: pairing.token.clone(),
+            controller: controller.map(str::to_owned),
+        };
         write_json(&mut stream, &hello).context("TLS handshake with the host failed")?;
         let info = match read_json(&mut stream, MAX_RESPONSE_FRAME)? {
             Response::Hello { version, width, height, backend, name } => {

@@ -50,6 +50,12 @@ pub enum Request {
     Hello {
         version: u32,
         token: String,
+        /// Who will act through this connection, such as `Claude Code`: the
+        /// program the person at the controller let use this computer. Absent
+        /// on a connection that only watches, and from a controller that does
+        /// not say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller: Option<String>,
     },
     /// Sent first, in place of `Hello`, by a controller that has the code the
     /// agent shows and nothing else. `message` is its half of the key

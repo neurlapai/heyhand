@@ -4,16 +4,51 @@
 use crate::session::{lock, Session, SharedView, Status, View};
 use anyhow::{anyhow, bail, Result};
 use heyhand_cli::computer::Output;
-use heyhand_cli::mcp::{DEVICE, LIST_DEVICES};
+use heyhand_cli::mcp::{self, DEVICE, LIST_DEVICES, RELEASE_ACCESS, REQUEST_ACCESS};
 use heyhand_core::pairing::Pairing;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// The most characters a name may have.
 const NAME_MAX: usize = 40;
 /// How long after the AI's last call it still counts as at work.
-const AT_WORK: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const AT_WORK: Duration = Duration::from_secs(5 * 60);
+/// How long an AI keeps its access to a computer without using it.
+const IDLE: Duration = Duration::from_secs(15 * 60);
+/// How long one `request_access` call waits for the user. Programs that run an
+/// AI give up on a tool after about a minute; the request itself stays open.
+const ANSWER_WAIT: Duration = Duration::from_secs(45);
+/// How long a request nobody waits on any more stays on show.
+const ASK_KEPT: Duration = Duration::from_secs(10 * 60);
+/// What an AI that gives no name is called.
+const UNNAMED: &str = "An AI";
+
+/// The AI that makes a tool call: its MCP session, which is what access is
+/// given to, and what the program it runs in calls itself.
+pub struct Caller {
+    pub session: String,
+    pub client: Option<String>,
+}
+
+/// An AI that was let onto a computer.
+struct Access {
+    ai: String,
+    /// The MCP session it was given to.
+    holder: String,
+    /// When it was last used.
+    used: Instant,
+}
+
+/// An AI waiting for the user to let it onto a computer.
+struct Ask {
+    ai: String,
+    reason: Option<String>,
+    holder: String,
+    /// When it last called to ask.
+    asked: Instant,
+}
 
 pub struct Device {
     /// Stays the same while the app runs, whatever happens to the list.
@@ -27,9 +62,51 @@ pub struct Device {
     wanted: bool,
     pub view: SharedView,
     session: Option<Arc<Session>>,
+    /// Whether an AI is let on without the user being asked. Kept across restarts.
+    open: bool,
+    access: Option<Access>,
+    ask: Option<Ask>,
+    /// The MCP session whose request the user turned down, until it is told.
+    refused: Option<String>,
 }
 
 impl Device {
+    fn new(id: u64, pairing: Pairing) -> Self {
+        Self {
+            id,
+            pairing,
+            name: None,
+            seen: None,
+            wanted: false,
+            view: Arc::new(Mutex::new(View::new())),
+            session: None,
+            open: false,
+            access: None,
+            ask: None,
+            refused: None,
+        }
+    }
+
+    /// Lets `ask` onto the computer in place of whoever was on it.
+    fn grant(&mut self, ask: Ask) {
+        if let Some(session) = &self.session {
+            session.set_controller(Some(&ask.ai));
+            session.note(format!("{} was given access", ask.ai), false);
+        }
+        self.access = Some(Access { ai: ask.ai, holder: ask.holder, used: Instant::now() });
+        (self.ask, self.refused) = (None, None);
+    }
+
+    /// Takes the computer back from the AI that is on it, saying `why` in the activity list.
+    fn end_access(&mut self, why: &str) {
+        if let Some(access) = self.access.take() {
+            if let Some(session) = &self.session {
+                session.set_controller(None);
+                session.note(format!("{}'s access ended: {why}", access.ai), false);
+            }
+        }
+    }
+
     /// What the remote computer calls itself, as far as is known.
     fn own_name(&self) -> Option<String> {
         match &lock(&self.view).status {
@@ -50,12 +127,20 @@ pub struct Row {
     pub paused: bool,
     /// The name the user gave it, for the field that changes it.
     pub given: String,
+    /// The AI that was let onto it.
+    pub ai: Option<String>,
+    /// The AI asking to be let onto it, and what it says it is about to do.
+    pub asking: Option<(String, Option<String>)>,
+    /// Whether an AI is let on without the user being asked.
+    pub open: bool,
 }
 
 pub struct Devices {
     list: Vec<Device>,
     file: PathBuf,
     next_id: u64,
+    /// Wakes the window when an AI asks for a computer.
+    waker: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 pub type Shared = Arc<Mutex<Devices>>;
@@ -64,7 +149,7 @@ impl Devices {
     /// Reads the list kept in `file`. The first time, takes over the one
     /// remote computer that earlier versions remembered in `former`.
     pub fn load(file: &Path, former: &Path) -> Self {
-        let mut devices = Self { list: Vec::new(), file: file.to_owned(), next_id: 1 };
+        let mut devices = Self { list: Vec::new(), file: file.to_owned(), next_id: 1, waker: None };
         let saved = std::fs::read_to_string(file).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok());
         match saved.as_ref().and_then(Value::as_array) {
             Some(entries) => {
@@ -79,13 +164,11 @@ impl Devices {
                     let id = devices.next_id;
                     devices.next_id += 1;
                     devices.list.push(Device {
-                        id,
-                        pairing,
                         name: text("name").and_then(|name| tidy(&name)),
                         seen: text("seen").and_then(|name| tidy(&name)),
                         wanted: entry.get("connect").and_then(Value::as_bool).unwrap_or(false),
-                        view: Arc::new(Mutex::new(View::new())),
-                        session: None,
+                        open: entry.get("open").and_then(Value::as_bool).unwrap_or(false),
+                        ..Device::new(id, pairing)
                     });
                 }
             }
@@ -105,7 +188,9 @@ impl Devices {
         let entries: Vec<Value> = self
             .list
             .iter()
-            .map(|d| json!({ "link": d.pairing.to_url(), "name": d.name, "seen": d.seen, "connect": d.wanted }))
+            .map(|d| {
+                json!({ "link": d.pairing.to_url(), "name": d.name, "seen": d.seen, "connect": d.wanted, "open": d.open })
+            })
             .collect();
         let _ = crate::write_private(&self.file, Value::Array(entries).to_string().as_bytes());
     }
@@ -171,6 +256,9 @@ impl Devices {
                 on: d.session.is_some(),
                 paused: d.session.as_ref().is_some_and(|s| s.paused()),
                 given: d.name.clone().unwrap_or_default(),
+                ai: d.access.as_ref().map(|access| access.ai.clone()),
+                asking: d.ask.as_ref().map(|ask| (ask.ai.clone(), ask.reason.clone())),
+                open: d.open,
             })
             .collect()
     }
@@ -187,17 +275,73 @@ impl Devices {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.list.push(Device {
-            id,
-            pairing,
-            name: None,
-            seen: None,
-            wanted: false,
-            view: Arc::new(Mutex::new(View::new())),
-            session: None,
-        });
+        self.list.push(Device::new(id, pairing));
         self.save();
         id
+    }
+
+    /// Has `waker` called when an AI asks for a computer, from the thread of its call.
+    pub fn wake_with(&mut self, waker: impl Fn() + Send + Sync + 'static) {
+        self.waker = Some(Box::new(waker));
+    }
+
+    /// Answers the AI that is asking for a device. Letting it on takes the
+    /// computer from an AI that had it; `always` also lets every later one on
+    /// without asking.
+    pub fn answer(&mut self, id: u64, allow: bool, always: bool) {
+        let Some(device) = self.find_mut(id) else { return };
+        let Some(ask) = device.ask.take() else { return };
+        if allow {
+            device.grant(ask);
+            if always {
+                device.open = true;
+                self.save();
+            }
+        } else {
+            if let Some(session) = &device.session {
+                session.note(format!("{} was refused access", ask.ai), true);
+            }
+            device.refused = Some(ask.holder);
+        }
+    }
+
+    /// Takes a device back from the AI that is on it.
+    pub fn end_access(&mut self, id: u64) {
+        if let Some(device) = self.find_mut(id) {
+            device.end_access("ended in Heyhand");
+        }
+    }
+
+    /// Sets whether an AI is let onto a device without the user being asked.
+    pub fn set_open(&mut self, id: u64, open: bool) {
+        if let Some(device) = self.find_mut(id) {
+            device.open = open;
+            self.save();
+        }
+    }
+
+    /// Ends what has run out: access that went unused, and requests whose AI stopped asking.
+    pub fn expire(&mut self) {
+        for device in &mut self.list {
+            if device.access.as_ref().is_some_and(|access| access.used.elapsed() > IDLE) {
+                device.end_access("not used for a while");
+            }
+            if device.ask.as_ref().is_some_and(|ask| ask.asked.elapsed() > ASK_KEPT) {
+                device.ask = None;
+            }
+        }
+    }
+
+    /// Ends everything an MCP session holds, as it closes.
+    pub fn forget_caller(&mut self, session: &str) {
+        for device in &mut self.list {
+            if device.access.as_ref().is_some_and(|access| access.holder == session) {
+                device.end_access("the AI's session closed");
+            }
+            if device.ask.as_ref().is_some_and(|ask| ask.holder == session) {
+                device.ask = None;
+            }
+        }
     }
 
     /// Disconnects a device and forgets it.
@@ -248,7 +392,11 @@ impl Devices {
 
     /// Ends a device's connection without changing whether the user wants it connected.
     fn disconnect_quietly(&mut self, id: u64) {
-        if let Some(session) = self.find_mut(id).and_then(|d| d.session.take()) {
+        let Some(device) = self.find_mut(id) else { return };
+        // Access is to a connected computer: connecting again starts without any.
+        device.end_access("the computer was disconnected");
+        (device.ask, device.refused) = (None, None);
+        if let Some(session) = device.session.take() {
             session.stop();
         }
     }
@@ -278,7 +426,13 @@ impl Devices {
     }
 
     /// The session a tool call is for: the device it names, or the only one connected.
+    #[cfg(test)]
     fn pick(&self, wanted: Option<&str>) -> Result<Arc<Session>> {
+        self.pick_device(wanted).map(|(_, session)| session)
+    }
+
+    /// The same, with the device's `id`.
+    fn pick_device(&self, wanted: Option<&str>) -> Result<(u64, Arc<Session>)> {
         let labels = self.labels();
         let quoted = |indices: &mut dyn Iterator<Item = usize>| {
             indices.map(|i| format!("{:?}", labels[i])).collect::<Vec<_>>().join(", ")
@@ -293,15 +447,19 @@ impl Devices {
                     }
                     bail!("there is no device {wanted:?}. The devices are: {}", quoted(&mut (0..labels.len())));
                 };
-                self.list[index].session.clone().ok_or_else(|| {
+                let session = self.list[index].session.clone().ok_or_else(|| {
                     anyhow!("{:?} is not connected; ask the user to connect it in the Heyhand app", labels[index])
-                })
+                })?;
+                Ok((self.list[index].id, session))
             }
             None => {
                 let on: Vec<usize> = (0..self.list.len()).filter(|i| self.list[*i].session.is_some()).collect();
                 match on.as_slice() {
                     [] => bail!("the app is not connected to a remote computer; ask the user to connect one"),
-                    [only] => Ok(self.list[*only].session.clone().expect("it was just seen to have one")),
+                    [only] => {
+                        let device = &self.list[*only];
+                        Ok((device.id, device.session.clone().expect("it was just seen to have one")))
+                    }
                     _ => bail!(
                         "more than one device is connected ({}): say which one in `device`",
                         quoted(&mut on.iter().copied())
@@ -311,8 +469,14 @@ impl Devices {
         }
     }
 
-    /// The answer to `list_devices`.
-    fn describe(&self) -> String {
+    /// The name a device goes by, as in [`Self::labels`].
+    fn label_of(&self, id: u64) -> String {
+        let index = self.list.iter().position(|d| d.id == id);
+        index.and_then(|index| self.labels().into_iter().nth(index)).unwrap_or_default()
+    }
+
+    /// The answer to `list_devices`, for the AI in MCP session `caller`.
+    fn describe(&self, caller: &str) -> String {
         if self.list.is_empty() {
             return "No devices: the app knows no remote computer yet. Ask the user to add one in the Heyhand app."
                 .into();
@@ -320,11 +484,18 @@ impl Devices {
         let lines: Vec<String> = self
             .rows()
             .iter()
-            .map(|row| {
+            .zip(&self.list)
+            .map(|(row, device)| {
+                let access = match &device.access {
+                    Some(access) if access.holder == caller => "; you have access",
+                    _ => "; call `request_access` before using it",
+                };
                 let state = match (&row.status, row.on) {
                     (Status::RemotePaused, true) => "control paused on the remote computer".to_owned(),
                     _ if row.paused => "agent control paused by the user".to_owned(),
-                    (Status::Connected { width, height, .. }, true) => format!("connected, screen {width} x {height}"),
+                    (Status::Connected { width, height, .. }, true) => {
+                        format!("connected, screen {width} x {height}{access}")
+                    }
                     (_, true) => "connecting: not reachable right now".to_owned(),
                     (_, false) => "not connected: the user has to connect it in the Heyhand app".to_owned(),
                 };
@@ -339,18 +510,131 @@ impl Devices {
     }
 }
 
-/// Runs one of the AI's tool calls on the device it is for.
-pub fn run_tool(devices: &Shared, name: &str, input: &Value) -> Result<Output> {
+/// Runs one of the AI's tool calls on the device it is for. Only the AI that
+/// was let onto a device may act on it.
+pub fn run_tool(devices: &Shared, caller: &Caller, name: &str, input: &Value) -> Result<Output> {
+    lock(devices).expire();
     if name == LIST_DEVICES {
-        return Ok(Output::Text(lock(devices).describe()));
+        return Ok(Output::Text(lock(devices).describe(&caller.session)));
     }
-    let session = lock(devices).pick(input.get(DEVICE).and_then(Value::as_str))?;
+    let (id, session) = lock(devices).pick_device(input.get(DEVICE).and_then(Value::as_str))?;
+    if name == REQUEST_ACCESS {
+        return request(devices, caller, id, &session, input);
+    }
+    {
+        let mut list = lock(devices);
+        let label = list.label_of(id);
+        let device = list.find_mut(id).ok_or_else(|| anyhow!("{label:?} was removed from the Heyhand app"))?;
+        let mine = device.access.as_mut().filter(|access| access.holder == caller.session);
+        if name == RELEASE_ACCESS {
+            return Ok(Output::Text(match mine {
+                Some(_) => {
+                    device.end_access("released by the AI");
+                    format!("Access to {label:?} released.")
+                }
+                None => format!("You had no access to {label:?}."),
+            }));
+        }
+        match mine {
+            Some(access) => access.used = Instant::now(),
+            None => bail!(
+                "you have not been let onto {label:?}: call `request_access` first, and wait for the user to allow it"
+            ),
+        }
+    }
     // The rest of the input is the tool's own.
     let mut input = input.clone();
     if let Some(fields) = input.as_object_mut() {
         fields.remove(DEVICE);
     }
     session.run_tool(name, &input)
+}
+
+/// Asks the user to let the caller onto a device, and waits a while for the answer.
+fn request(devices: &Shared, caller: &Caller, id: u64, session: &Session, input: &Value) -> Result<Output> {
+    let said = input.get(mcp::NAME).and_then(Value::as_str);
+    let ai = mcp::label(said, caller.client.as_deref()).unwrap_or_else(|| UNNAMED.to_owned());
+    let reason = input.get(mcp::REASON).and_then(Value::as_str).and_then(|reason| brief(reason, REASON_MAX));
+    let gone = || anyhow!("the computer was removed from the Heyhand app");
+    let declined =
+        || anyhow!("The user declined: you may not use this computer. Do not ask again unless they tell you to.");
+    let granted = |label: &str| {
+        // The remote computer shows who controls it from now, not from the first action.
+        session.warm();
+        Ok(Output::Text(format!(
+            "Access to {label:?} granted. Take a screenshot to see its screen, and call `release_access` when your work there is done."
+        )))
+    };
+    {
+        let mut list = lock(devices);
+        let label = list.label_of(id);
+        let device = list.find_mut(id).ok_or_else(gone)?;
+        if let Some(access) = device.access.as_mut().filter(|access| access.holder == caller.session) {
+            access.used = Instant::now();
+            drop(list);
+            return granted(&label);
+        }
+        // The answer to a request that stopped waiting before the user turned it down.
+        if device.refused.as_deref() == Some(caller.session.as_str()) {
+            device.refused = None;
+            return Err(declined());
+        }
+        let ask = Ask { ai: ai.clone(), reason, holder: caller.session.clone(), asked: Instant::now() };
+        // Not asking is for a computer that is free: taking it from another AI is the user's to decide.
+        if device.open && device.access.is_none() {
+            device.grant(ask);
+            drop(list);
+            return granted(&label);
+        }
+        let asked_already = device.ask.as_ref().is_some_and(|ask| ask.holder == caller.session);
+        (device.ask, device.refused) = (Some(ask), None);
+        if !asked_already {
+            session.note(format!("{ai} asks for access"), false);
+            if let Some(waker) = &list.waker {
+                waker();
+            }
+        }
+    }
+    let until = Instant::now() + ANSWER_WAIT;
+    loop {
+        std::thread::sleep(Duration::from_millis(150));
+        let mut list = lock(devices);
+        let label = list.label_of(id);
+        let device = list.find_mut(id).ok_or_else(gone)?;
+        if device.access.as_ref().is_some_and(|access| access.holder == caller.session) {
+            drop(list);
+            return granted(&label);
+        }
+        if device.refused.as_deref() == Some(caller.session.as_str()) {
+            device.refused = None;
+            return Err(declined());
+        }
+        match device.ask.as_mut().filter(|ask| ask.holder == caller.session) {
+            // Still wanted: the request stays on show.
+            Some(ask) => ask.asked = Instant::now(),
+            None => bail!("the request was withdrawn: {label:?} was disconnected, or another request took its place"),
+        }
+        if Instant::now() >= until {
+            return Ok(Output::Text(format!(
+                "Not granted yet: the user has not answered. The request for {label:?} is waiting in the Heyhand app on this computer. Tell the user, then call `request_access` again to keep waiting."
+            )));
+        }
+    }
+}
+
+/// The most characters of an AI's reason that are shown.
+const REASON_MAX: usize = 140;
+
+/// Text on one line, cut to `max` characters. `None` if nothing is left.
+fn brief(text: &str, max: usize) -> Option<String> {
+    // A line break is a gap between words, not nothing.
+    let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut short: String = words.chars().take(max).collect();
+    if words.chars().count() > max {
+        short.push('…');
+    }
+    Some(short).filter(|text| !text.is_empty())
 }
 
 /// A name as it is kept: trimmed, on one line and not too long. `None` if nothing is left.
@@ -431,7 +715,7 @@ mod tests {
         let first = list.pick(Some("127.0.0.1")).unwrap();
         let error = first.run_tool("screenshot", &json!({})).err().unwrap();
         assert!(error.to_string().contains("paused"));
-        assert!(list.describe().contains("paused"));
+        assert!(list.describe("").contains("paused"));
         assert!(!list.pick(Some("127.0.0.2")).unwrap().paused());
         list.set_paused(a, false);
         assert!(!first.paused());
@@ -441,6 +725,96 @@ mod tests {
         assert!(list.pick(Some("127.0.0.1")).unwrap().paused());
         assert_eq!(list.wanted(), [a, b]);
         list.stop_all();
+    }
+
+    #[test]
+    fn an_ai_acts_only_after_the_user_lets_it_on() {
+        let mut list = devices("access");
+        let a = list.add(pairing("127.0.0.1"));
+        // Nothing answers at the address; that the call gets as far as the network is what is checked.
+        list.connect(a, || {});
+        let shared: Shared = Arc::new(Mutex::new(list));
+        let caller = |session: &str| Caller { session: session.into(), client: Some("Claude Code".into()) };
+        let call = |session: &str, tool: &str| match run_tool(&shared, &caller(session), tool, &json!({})) {
+            Ok(Output::Text(text)) => text,
+            Ok(Output::Png(_)) => "picture".into(),
+            Err(error) => format!("error: {error:#}"),
+        };
+        assert!(call("one", "screenshot").contains("call `request_access` first"));
+
+        // The request waits for the user, who sees who asks.
+        let asking = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                let input = json!({"name": "Claude", "reason": "Check  the\nbuild"});
+                run_tool(
+                    &shared,
+                    &Caller { session: "one".into(), client: Some("Claude Code".into()) },
+                    REQUEST_ACCESS,
+                    &input,
+                )
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+            })
+        };
+        let seen = loop {
+            if let Some(asking) = lock(&shared).rows()[0].asking.clone() {
+                break asking;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(seen, ("Claude Code".to_owned(), Some("Check the build".to_owned())));
+        lock(&shared).answer(a, false, false);
+        assert!(asking.join().unwrap().unwrap_err().contains("declined"));
+        assert!(call("one", "screenshot").contains("request_access"));
+
+        // Let on, it is the one that may act, and nobody else.
+        let asking = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                run_tool(&shared, &Caller { session: "one".into(), client: None }, REQUEST_ACCESS, &json!({})).is_ok()
+            })
+        };
+        while lock(&shared).rows()[0].asking.is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        lock(&shared).answer(a, true, false);
+        assert!(asking.join().unwrap());
+        assert_eq!(lock(&shared).rows()[0].ai.as_deref(), Some(UNNAMED));
+        assert!(!call("one", "screenshot").contains("request_access"), "it gets as far as the network");
+        assert!(call("two", "screenshot").contains("call `request_access` first"));
+        assert!(call("two", RELEASE_ACCESS).contains("had no access"));
+        assert!(call("one", RELEASE_ACCESS).contains("released"));
+        assert!(lock(&shared).rows()[0].ai.is_none());
+        assert!(call("one", "screenshot").contains("request_access"));
+
+        // Told not to ask, the app lets the next one on at once; a closed session gives it back.
+        lock(&shared).set_open(a, true);
+        assert!(call("two", REQUEST_ACCESS).contains("granted"));
+        assert_eq!(lock(&shared).rows()[0].ai.as_deref(), Some("Claude Code"));
+        // Another AI does not take the computer from it unasked.
+        let third = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                run_tool(&shared, &Caller { session: "three".into(), client: None }, REQUEST_ACCESS, &json!({})).is_ok()
+            })
+        };
+        while lock(&shared).rows()[0].asking.is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        lock(&shared).answer(a, false, false);
+        assert!(!third.join().unwrap());
+        assert!(call("two", RELEASE_ACCESS).contains("released"));
+        assert!(call("two", REQUEST_ACCESS).contains("granted"));
+        lock(&shared).forget_caller("two");
+        assert!(lock(&shared).rows()[0].ai.is_none());
+        // Disconnecting ends access as well.
+        assert!(call("two", REQUEST_ACCESS).contains("granted"));
+        lock(&shared).disconnect(a);
+        assert!(lock(&shared).rows()[0].ai.is_none());
+        let again = Devices::load(&lock(&shared).file.clone(), Path::new("/nonexistent"));
+        assert!(again.rows()[0].open, "not asking is remembered");
+        lock(&shared).stop_all();
     }
 
     #[test]
@@ -460,7 +834,7 @@ mod tests {
         list.connect(b, || {});
         assert!(problem(&list, None).contains(r#"more than one device is connected ("Den", "Office")"#));
         assert!(list.pick(Some("Office")).is_ok());
-        assert!(list.describe().starts_with("2 devices."));
+        assert!(list.describe("").starts_with("2 devices."));
         list.disconnect(a);
         assert!(list.pick(None).is_ok());
         assert_eq!(list.wanted(), [b]);

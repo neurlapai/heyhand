@@ -51,7 +51,12 @@ pub struct Computer {
 impl Computer {
     /// Connects to the host. Screenshots are at most `max_edge` pixels on their long side.
     pub fn connect(pairing: &Pairing, max_edge: u32) -> Result<Self> {
-        let conn = Connection::connect(pairing)?;
+        Self::connect_as(pairing, max_edge, None)
+    }
+
+    /// Connects on behalf of `controller`, which the agent shows at the remote computer.
+    pub fn connect_as(pairing: &Pairing, max_edge: u32, controller: Option<&str>) -> Result<Self> {
+        let conn = Connection::connect_as(pairing, controller)?;
         let display = (conn.info().width, conn.info().height);
         let shot = fit(display.0, display.1, max_edge, max_edge);
         Ok(Self { conn, display, shot, max_edge })

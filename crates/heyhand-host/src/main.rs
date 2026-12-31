@@ -61,7 +61,12 @@ fn main() -> Result<()> {
             return;
         }
         match event {
-            Event::Connected { peer } => eprintln!("heyhand-host: {peer}: paired controller connected"),
+            Event::Connected { peer, controller: None } => {
+                eprintln!("heyhand-host: {peer}: paired controller connected")
+            }
+            Event::Connected { peer, controller: Some(who) } => {
+                eprintln!("heyhand-host: {peer}: paired controller connected for {who}")
+            }
             Event::Disconnected { peer } => eprintln!("heyhand-host: {peer}: disconnected"),
             Event::Action { peer, what, .. } => eprintln!("heyhand-host: {peer}: {what}"),
             Event::Failed { peer, error } => eprintln!("heyhand-host: {peer}: {error}"),
