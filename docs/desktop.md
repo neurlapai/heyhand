@@ -206,4 +206,4 @@ automatically**, which is off by default.
 - On macOS, run the application from a writable folder. Updates replace the
   app bundle. Windows and Linux replace the executable in place.
 - A build without an embedded release key cannot update itself. See
-  [publishing a release](development.md#publishing-a-release).
+  [publishing a release](RELEASING.md).

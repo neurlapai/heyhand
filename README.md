@@ -136,12 +136,6 @@ Remove pairing codes, private URLs and personal information from screenshots.
 For code changes, start from **`dev`**, run the [checks](docs/development.md#checks)
 and open a pull request against **`dev`**.
 
-### Publishing a release
-
-The [release workflow](.github/workflows/release.yml) runs on pushes to **`prod`**.
-See the [maintainer guide](docs/development.md#publishing-a-release) for versioning,
-signing and publishing.
-
 ## License
 
 The Rust workspace declares the [MIT license](Cargo.toml). The bundled
