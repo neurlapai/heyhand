@@ -134,6 +134,9 @@ fn run() -> Result<()> {
     .map_err(|e| anyhow::anyhow!("cannot open the window: {e}"))
 }
 
+/// How tall the list of computers gets before it scrolls: two of them and the edge of a third.
+const DEVICES_HEIGHT: f32 = 196.0;
+
 struct App {
     brand: Brand,
     /// The remote computers, shared with the MCP server.
@@ -264,7 +267,7 @@ impl App {
             .fill(if selected { RAISED } else { WELL })
             .stroke(egui::Stroke::new(1.0, if selected { TEAL } else { LINE }))
             .corner_radius(egui::CornerRadius::same(8))
-            .inner_margin(egui::Margin::symmetric(10, 8));
+            .inner_margin(egui::Margin::symmetric(10, 7));
         // A click on its name or its state shows its screen.
         let mut chosen = false;
         let mut pick = |ui: &mut egui::Ui, label: egui::Label| {
@@ -273,6 +276,8 @@ impl App {
         };
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.menu_button("···", |ui| {
@@ -335,9 +340,13 @@ impl App {
         card(ui, |ui| {
             ui.label(text("Remote computers", Weight::Bold, 16.0));
             let rows = lock(&self.devices).rows();
-            for row in &rows {
-                self.device(ui, row);
-            }
+            // A long list scrolls by itself, so what is under it stays in reach.
+            egui::ScrollArea::vertical().id_salt("devices").max_height(DEVICES_HEIGHT).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for row in &rows {
+                    self.device(ui, row);
+                }
+            });
             let busy = self.pairing.is_some();
             if !rows.is_empty() {
                 if !self.adding {
