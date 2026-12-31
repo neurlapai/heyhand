@@ -163,40 +163,39 @@ jobs:
             codesign --force --options runtime --timestamp --sign "$HEYHAND_SIGN_IDENTITY" \
               target/release/heyhand-cli target/release/heyhand-host
           fi
-      - name: Have Apple notarize the apps
+      - name: See whether Apple can notarize
         run: |
           if [ -z "${HEYHAND_SIGN_IDENTITY:-}" ]; then exit 0; fi
           if [ -z "$NOTARY_APPLE_ID" ] || [ -z "$NOTARY_TEAM_ID" ] || [ -z "$NOTARY_PASSWORD" ]; then
             echo "::warning::The macOS apps are signed but not notarized: APPLE_ID, APPLE_TEAM_ID or APPLE_APP_PASSWORD is not set."
             exit 0
           fi
+          echo "NOTARIZE=1" >> "$GITHUB_ENV"
+      - name: Have Apple notarize the apps
+        if: env.NOTARIZE
+        run: |
           for app in "target/macos/Heyhand.app" "target/macos/Heyhand Agent.app"; do
-            zip="$RUNNER_TEMP/notarize.zip"
-            rm -f "$zip"
-            ditto -c -k --keepParent "$app" "$zip"
-            xcrun notarytool submit "$zip" --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" \
-              --password "$NOTARY_PASSWORD" --wait --output-format json > "$RUNNER_TEMP/notary.json" || true
-            status="$(plutil -extract status raw "$RUNNER_TEMP/notary.json" 2>/dev/null || true)"
-            if [ "$status" != Accepted ]; then
-              id="$(plutil -extract id raw "$RUNNER_TEMP/notary.json" 2>/dev/null || true)"
-              if [ -n "$id" ]; then
-                xcrun notarytool log "$id" --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" \
-                  --password "$NOTARY_PASSWORD" || true
-              fi
-              echo "::error::Apple did not notarize $app (${status:-no answer})."
-              exit 1
-            fi
-            # The proof goes into the app, so it opens on a Mac that is offline.
-            xcrun stapler staple "$app"
+            scripts/notarize-macos "$app"
             spctl --assess --type execute --verbose "$app"
           done
+      # The zipped apps are what installed copies update from; the disk images
+      # are what a person downloads to install.
       - name: Name the builds
         run: |
           mkdir dist
           ditto -c -k --keepParent "target/macos/Heyhand.app" dist/heyhand-app-macos-aarch64.zip
           ditto -c -k --keepParent "target/macos/Heyhand Agent.app" dist/heyhand-agent-macos-aarch64.zip
+          scripts/dmg-macos "target/macos/Heyhand.app" dist/heyhand-app-macos-aarch64.dmg
+          scripts/dmg-macos "target/macos/Heyhand Agent.app" dist/heyhand-agent-macos-aarch64.dmg
           cp target/release/heyhand-host dist/heyhand-host-macos-aarch64
           cp target/release/heyhand-cli dist/heyhand-cli-macos-aarch64
+      - name: Have Apple notarize the disk images
+        if: env.NOTARIZE
+        run: |
+          for image in dist/*.dmg; do
+            scripts/notarize-macos "$image"
+            spctl --assess --type open --context context:primary-signature --verbose "$image"
+          done
       - name: Put the certificate away
         if: always()
         run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
@@ -245,8 +244,13 @@ jobs:
           key="$RUNNER_TEMP/release.key"
           (umask 077 && printf '%s\n' "$RELEASE_KEY" > "$key")
           trap 'rm -f "$key"' EXIT
+          # Installed copies update from everything but the disk images.
+          builds=()
+          for build in dist/heyhand-app-* dist/heyhand-agent-*; do
+            case "$build" in *.dmg) ;; *) builds+=("$build") ;; esac
+          done
           cargo run --release -p heyhand-release -- manifest --key "$key" --version "$VERSION" \
-            --out dist dist/heyhand-app-* dist/heyhand-agent-*
+            --out dist "${builds[@]}"
       - name: Publish the release
         if: steps.key.outputs.present
         env:

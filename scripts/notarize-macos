@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# On a Mac: has Apple notarize an app or a disk image signed with a Developer ID
+# certificate, and puts the proof into it, so it opens on a Mac that is offline.
+# Usage: NOTARY_APPLE_ID=... NOTARY_TEAM_ID=... NOTARY_PASSWORD=... scripts/notarize-macos "target/macos/Heyhand.app"
+# The password is an app-specific one, from account.apple.com.
+set -euo pipefail
+item="$1"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+sent="$item"
+if [ -d "$item" ]; then
+  # An app goes to Apple zipped.
+  sent="$work/app.zip"
+  ditto -c -k --keepParent "$item" "$sent"
+fi
+xcrun notarytool submit "$sent" --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" \
+  --password "$NOTARY_PASSWORD" --wait --output-format json > "$work/answer.json" || true
+status="$(plutil -extract status raw "$work/answer.json" 2>/dev/null || true)"
+if [ "$status" != Accepted ]; then
+  id="$(plutil -extract id raw "$work/answer.json" 2>/dev/null || true)"
+  if [ -n "$id" ]; then
+    xcrun notarytool log "$id" --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" \
+      --password "$NOTARY_PASSWORD" >&2 || true
+  fi
+  echo "Apple did not notarize $item (${status:-no answer})." >&2
+  exit 1
+fi
+xcrun stapler staple "$item"

@@ -422,8 +422,10 @@ Release workflow builds for Linux, Windows and macOS, signs the manifest and
 publishes the GitHub release `v<version>`. It refuses a version that is
 already released. Without the secret it only attaches the builds to its run.
 
-The macOS apps are signed with a Developer ID certificate and notarized by
-Apple when the repository has these secrets, and signed ad hoc without them:
+For macOS each app is published twice: zipped, which installed copies update
+from, and as a disk image (`.dmg`) to download and install from. Both are
+signed with a Developer ID certificate and notarized by Apple when the
+repository has these secrets, and signed ad hoc without them:
 
 | Secret | What it holds |
 | --- | --- |
