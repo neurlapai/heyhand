@@ -210,6 +210,10 @@ controlled, and the agent says from which address and by what, such as
 through it, such as an earlier version of the app, counts as controlling from
 its first action.
 
+The computer counts as controlled for five seconds after a controller's
+connection closes, so one that connects anew for each thing it does, as
+`heyhand-cli` does, shows as one stay and not as a flicker.
+
 While the computer is controlled, the agent marks its screen for whoever sits
 at it: a glow moves around the edges of the screen, and a pointer in the shape
 of the Heyhand symbol follows the controller's pointer and ripples when it
