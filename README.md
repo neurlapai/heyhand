@@ -306,7 +306,8 @@ which is off at first.
   the manifest gives, the version is higher than the one running, and the new
   build starts on this computer. Otherwise the app stays as it is and says why.
 - The agent is never replaced while a controller is at work on its computer,
-  that is within five minutes of the controller's last action. With automatic
+  that is within five minutes of its last action or of the AI's last look at
+  the screen. With automatic
   updates on, it waits for that. A connected app sees a short break and
   connects again by itself, with the same pairing.
 - The app does not install by itself within five minutes of the AI's last call.

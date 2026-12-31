@@ -93,7 +93,11 @@ impl Activity {
                     self.note(format!("{} disconnected", computer(&peer)), false);
                 }
             }
-            Event::Action { summary, watching, pressing, .. } => {
+            Event::Action { summary, watching, studying, pressing, .. } => {
+                // A screenshot the AI asked for is the AI at work, even if it only looks.
+                if studying {
+                    self.acted = Some(Instant::now());
+                }
                 if pressing {
                     self.overlay.pressed();
                 }
@@ -561,6 +565,7 @@ mod tests {
             what: String::new(),
             summary: summary.into(),
             watching,
+            studying: false,
             pressing: false,
         };
         activity.on_event(action("Look at the screen", true));

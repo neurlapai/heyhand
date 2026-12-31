@@ -173,10 +173,11 @@ fn prepare(place: &Place, download: &Path, unpacked: &Path) -> Result<PathBuf> {
     if !done.is_ok_and(|status| status.success()) {
         bail!("cannot unpack the update");
     }
-    let fresh = unpacked.join(place.name());
-    if !fresh.is_dir() {
-        bail!("the update does not hold {}", place.name());
-    }
+    // The one app in it, whatever this copy has been renamed to.
+    let _ = place;
+    let apps = std::fs::read_dir(unpacked)?.filter_map(|entry| Some(entry.ok()?.path()));
+    let mut apps = apps.filter(|path| path.is_dir() && path.extension().is_some_and(|ext| ext == "app"));
+    let (Some(fresh), None) = (apps.next(), apps.next()) else { bail!("the update does not hold one app") };
     let checked = Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&fresh).status();
     if !checked.is_ok_and(|status| status.success()) {
         bail!("macOS does not accept the signature of the new version");

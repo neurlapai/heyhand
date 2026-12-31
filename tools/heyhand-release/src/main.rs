@@ -123,7 +123,11 @@ fn sign(
     trial: bool,
     builds: &[PathBuf],
 ) -> Result<()> {
-    Version::parse(version)?;
+    // Exactly as the builds say it, or none of them would be taken for this release.
+    let Version(major, minor, patch) = Version::parse(version)?;
+    if version != format!("{major}.{minor}.{patch}") {
+        bail!("write the version as {major}.{minor}.{patch}");
+    }
     let public = manifest::public_key(secret)?;
     if !trial && heyhand_update::key() != Some(public.as_str()) {
         bail!(
@@ -134,6 +138,10 @@ fn sign(
     let mut assets = Vec::new();
     for build in builds {
         let name = build.file_name().and_then(|name| name.to_str()).context("a build has no readable name")?;
+        // What an earlier run wrote into the same folder.
+        if name == MANIFEST || name == SIGNATURE {
+            continue;
+        }
         let (product, os, arch) = parts(name)?;
         let bytes = std::fs::read(build).with_context(|| format!("cannot read {}", build.display()))?;
         if assets.iter().any(|a: &Asset| (a.product.as_str(), a.os.as_str(), a.arch.as_str()) == (product, os, arch)) {

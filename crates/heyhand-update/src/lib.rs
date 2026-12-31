@@ -127,6 +127,8 @@ struct Shared {
 enum Order {
     Check,
     Install,
+    /// Nothing to do but look again at what is waiting.
+    Wake,
 }
 
 /// The app's hold on its updates. Cheap to keep around; the work is on a thread of its own.
@@ -188,7 +190,7 @@ impl Updater {
         lock(&self.shared).auto = auto;
         let _ = std::fs::write(&self.settings, serde_json::json!({ "auto": auto }).to_string());
         // Something may be waiting for just this.
-        let _ = self.orders.send(Order::Check);
+        let _ = self.orders.send(Order::Wake);
     }
 
     /// Asks now, and says so if asking fails.
@@ -229,6 +231,7 @@ impl Worker {
             let (asked, install) = match inbox.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(Order::Check) => (true, false),
                 Ok(Order::Install) => (false, true),
+                Ok(Order::Wake) => (false, false),
                 Err(RecvTimeoutError::Timeout) => (false, false),
                 Err(RecvTimeoutError::Disconnected) => return,
             };
@@ -243,9 +246,9 @@ impl Worker {
             };
             let by_itself = ready && !(self.busy)();
             if install || by_itself {
-                // Comes back only if it failed.
-                self.install();
-                gave_up = true;
+                // Comes back only if it did not happen. Held back by the computer
+                // being in use, it is tried again once that is over.
+                gave_up = !self.install(!install);
             }
         }
     }
@@ -275,10 +278,12 @@ impl Worker {
         self.set(stage);
     }
 
-    fn install(&self) {
+    /// Installs what was found. Returns only if that did not happen: `true` if
+    /// it was held back because the computer is in use, `false` if it failed.
+    fn install(&self, by_itself: bool) -> bool {
         let (version, asset) = match &lock(&self.shared).found {
             Some(found) => (found.version.clone(), found.asset.clone()),
-            None => return,
+            None => return false,
         };
         self.set(Stage::Downloading(0));
         let progress = |percent: u8| {
@@ -289,11 +294,20 @@ impl Worker {
                 (self.repaint)();
             }
         };
-        // A remote computer that someone is using is never pulled from under them.
-        let may_swap = || !(self.product == Product::Agent && (self.busy)());
-        if let Err(error) = install::install(self.product, &version, &asset, &self.state_dir, &progress, &may_swap) {
-            self.set(Stage::Failed(format!("{error:#}")));
+        // A remote computer that someone is using is never pulled from under them,
+        // and nothing restarts by itself under work that began during the download.
+        let held = std::cell::Cell::new(false);
+        let may_swap = || {
+            held.set((self.product == Product::Agent || by_itself) && (self.busy)());
+            !held.get()
+        };
+        let result = install::install(self.product, &version, &asset, &self.state_dir, &progress, &may_swap);
+        match result {
+            Err(_) if held.get() && by_itself => self.set(Stage::Available),
+            Err(error) => self.set(Stage::Failed(format!("{error:#}"))),
+            Ok(()) => {}
         }
+        held.get() && by_itself
     }
 }
 

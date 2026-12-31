@@ -93,13 +93,15 @@ pub enum Event {
         peer: String,
     },
     /// A request. `what` is the request itself, for a log; `summary` says it
-    /// for a person. `watching` marks the requests that only look, `pressing`
+    /// for a person. `watching` marks the requests that only look, `studying`
+    /// those of them that look for the AI and not for the mirror, `pressing`
     /// those that press a mouse button.
     Action {
         peer: String,
         what: String,
         summary: String,
         watching: bool,
+        studying: bool,
         pressing: bool,
     },
     /// A connection that was refused or broke.
@@ -527,6 +529,7 @@ fn serve_requests(
             what: describe(&request),
             summary: summarize(&request),
             watching: matches!(request, Request::Screenshot { .. } | Request::CursorPosition),
+            studying: matches!(request, Request::Screenshot { plain: true, .. }),
             pressing: matches!(request, Request::Click { .. } | Request::MouseDown { .. } | Request::Drag { .. }),
         });
         let pressed = match &request {
