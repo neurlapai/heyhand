@@ -421,7 +421,17 @@ is made by raising `version` in `Cargo.toml` and merging into `prod`: the
 Release workflow builds for Linux, Windows and macOS, signs the manifest and
 publishes the GitHub release `v<version>`. It refuses a version that is
 already released. Without the secret it only attaches the builds to its run.
-The macOS apps it makes are signed ad hoc, not with a certificate.
+
+The macOS apps are signed with a Developer ID certificate and notarized by
+Apple when the repository has these secrets, and signed ad hoc without them:
+
+| Secret | What it holds |
+| --- | --- |
+| `MACOS_CERTIFICATE` | the *Developer ID Application* certificate with its key, exported from Keychain Access as a `.p12`, in base64 (`base64 -i certificate.p12`) |
+| `MACOS_CERTIFICATE_PASSWORD` | the password given to that `.p12` |
+| `APPLE_ID` | the Apple account that notarizes |
+| `APPLE_TEAM_ID` | its team, the ten characters in the certificate's name |
+| `APPLE_APP_PASSWORD` | an app-specific password of that account, from account.apple.com |
 
 By hand, it is the same steps. Raise `version` in `Cargo.toml`, build the two apps for each
 system and name the files `heyhand-PRODUCT-OS-ARCH`: `.exe` on Windows, and on
