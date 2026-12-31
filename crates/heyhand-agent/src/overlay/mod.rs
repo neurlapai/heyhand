@@ -226,31 +226,6 @@ fn zone(point: (i32, i32), body: [i32; 4], button: [i32; 4]) -> u8 {
     }
 }
 
-/// The pointer's outline, tip first, in units of about a pixel at 100% scaling.
-const ARROW: [(f32, f32); 7] =
-    [(0.0, 0.0), (0.0, 17.0), (3.9, 13.4), (6.6, 19.4), (9.2, 18.2), (6.6, 12.4), (11.8, 12.4)];
-
-/// Distance from `p` to the edge of `polygon`, negative inside it.
-fn signed_distance(polygon: &[(f32, f32)], p: (f32, f32)) -> f32 {
-    let mut nearest = f32::MAX;
-    let mut inside = false;
-    for (i, &a) in polygon.iter().enumerate() {
-        let b = polygon[(i + 1) % polygon.len()];
-        let (ex, ey) = (b.0 - a.0, b.1 - a.1);
-        let along = (((p.0 - a.0) * ex + (p.1 - a.1) * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
-        let (dx, dy) = (p.0 - a.0 - ex * along, p.1 - a.1 - ey * along);
-        nearest = nearest.min((dx * dx + dy * dy).sqrt());
-        if (a.1 > p.1) != (b.1 > p.1) && p.0 < a.0 + (p.1 - a.1) / ey * ex {
-            inside = !inside;
-        }
-    }
-    if inside {
-        -nearest
-    } else {
-        nearest
-    }
-}
-
 /// A colour with its opacity already multiplied in, as layered windows want it.
 fn premultiplied(rgb: [f32; 3], alpha: f32) -> u32 {
     let alpha = alpha.clamp(0.0, 1.0);
@@ -272,15 +247,6 @@ fn beneath(over: u32, under: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_arrow_has_an_inside_and_an_outside() {
-        assert!(signed_distance(&ARROW, (2.0, 8.0)) < 0.0, "in the body");
-        assert!(signed_distance(&ARROW, (6.5, 16.0)) < 0.0, "in the tail");
-        assert!(signed_distance(&ARROW, (10.0, 4.0)) > 0.0, "right of the tip");
-        assert!(signed_distance(&ARROW, (-3.0, 5.0)) > 2.9, "left of the edge");
-        assert_eq!(signed_distance(&ARROW, (0.0, 0.0)), 0.0, "the tip is on the edge");
-    }
 
     #[test]
     fn the_button_is_told_from_the_rest_of_the_message() {

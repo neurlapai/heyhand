@@ -13,8 +13,7 @@ use clap::Parser;
 use eframe::egui;
 use heyhand_core::pairing::{parse_address, Pairing};
 use heyhand_ui::{
-    caption, card, chip, primary, text, Brand, Product, Weight, AMBER, CYAN, FAINT, GREEN, ICE, INK, LINE, MUTED, RED,
-    WELL,
+    caption, card, chip, primary, text, Brand, Product, Weight, AMBER, FAINT, GREEN, ICE, INK, LINE, MUTED, RED, WELL,
 };
 use session::{lock, Session, SharedView, Status, View};
 use std::path::{Path, PathBuf};
@@ -22,12 +21,14 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Drawn under the ring and the ripple, so they show on a screen of any colour.
+/// Drawn under the ripple, so it shows on a screen of any colour.
 const OUTLINE: egui::Color32 = egui::Color32::from_rgba_premultiplied(3, 12, 17, 200);
 const COPIED_NOTE: Duration = Duration::from_secs(2);
 const SIDE_WIDTH: f32 = 340.0;
 const CLICK_FADE: Duration = Duration::from_millis(700);
-/// How fast the ring closes on the pointer: the share of the gap covered per second.
+/// How large the remote pointer is drawn, in points.
+const POINTER_SIDE: f32 = 34.0;
+/// How fast the drawn pointer closes on the real one: the share of the gap covered per second.
 const POINTER_GLIDE: f32 = 12.0;
 
 #[derive(Parser)]
@@ -151,7 +152,7 @@ struct App {
     copied: Option<(&'static str, Instant)>,
     texture: Option<egui::TextureHandle>,
     shown_seq: u64,
-    /// Where the pointer ring is drawn, as a fraction of the display.
+    /// Where the pointer is drawn, as a fraction of the display.
     ring: Option<(f32, f32)>,
 }
 
@@ -414,7 +415,7 @@ impl App {
         painter.rect_stroke(rect, corners, egui::Stroke::new(1.0, LINE), egui::StrokeKind::Outside);
 
         let at = |(x, y): (f32, f32)| rect.min + egui::vec2(x * rect.width(), y * rect.height());
-        // A ring around the remote pointer, so it is easy to find and follow.
+        // The remote pointer, drawn as the symbol so it is easy to find and follow.
         // It glides to each new position, so a jump across the screen can be followed.
         if let Some(target) = pointer {
             let from = self.ring.unwrap_or(target);
@@ -426,9 +427,6 @@ impl App {
                 ui.ctx().request_repaint();
             }
             self.ring = Some(ring);
-            painter.circle_filled(at(ring), 16.0, CYAN.gamma_multiply(0.10));
-            painter.circle_stroke(at(ring), 16.0, egui::Stroke::new(6.0, OUTLINE));
-            painter.circle_stroke(at(ring), 16.0, egui::Stroke::new(3.0, CYAN));
         }
         // A ripple where the AI just clicked.
         if let Some((point, when)) = click {
@@ -439,6 +437,10 @@ impl App {
                 painter.circle_stroke(at(point), radius, egui::Stroke::new(4.0, ICE.gamma_multiply(fade)));
                 ui.ctx().request_repaint();
             }
+        }
+        // Above the ripple, as a pointer is above what it presses.
+        if let Some(ring) = self.ring.filter(|_| pointer.is_some()) {
+            self.brand.pointer(&painter, at(ring), POINTER_SIDE);
         }
     }
 }
