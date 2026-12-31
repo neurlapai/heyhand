@@ -234,7 +234,11 @@ impl App {
         self.pairing = None;
         match result {
             Ok(pairing) => self.added(pairing, ctx),
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                // Shown where the address was typed, also if that was closed meanwhile.
+                self.error = Some(error);
+                self.adding = true;
+            }
         }
     }
 
@@ -431,7 +435,11 @@ impl App {
             }
             if busy {
                 ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
+                    if ui
+                        .button("Close")
+                        .on_hover_text("Pairing goes on, and the computer is added when it is done.")
+                        .clicked()
+                    {
                         ui.close();
                     }
                     ui.spinner();
@@ -442,11 +450,15 @@ impl App {
             }
         });
         if closed {
-            self.pairing = None;
             self.adding = false;
             self.error = None;
-            self.code.clear();
-            self.address.clear();
+            // A pairing under way goes on: the agent may already have taken the
+            // code, which works only once. Its result is taken when it comes, and
+            // what was typed is kept in case it has to be tried again.
+            if self.pairing.is_none() {
+                self.code.clear();
+                self.address.clear();
+            }
         }
     }
 
@@ -697,7 +709,8 @@ impl App {
             } else {
                 egui::ScrollArea::both().id_salt(("screen", row.id)).auto_shrink(false).show(ui, |ui| {
                     if let Some(tex) = &self.texture {
-                        ui.set_min_size(tex.resolution_vec2());
+                        let size = tex.resolution_vec2();
+                        ui.set_min_size(size * actual_scale(row, size.x, ui.ctx().pixels_per_point()));
                     }
                     self.screen(ui, row);
                 });
@@ -734,7 +747,11 @@ impl App {
         // Fit the remote screen into the space, keeping its shape.
         let space = ui.available_rect_before_wrap();
         let size = texture.resolution_vec2();
-        let scale = if self.fit { (space.width() / size.x).min(space.height() / size.y) } else { 1.0 };
+        let scale = if self.fit {
+            (space.width() / size.x).min(space.height() / size.y)
+        } else {
+            actual_scale(row, size.x, ui.ctx().pixels_per_point())
+        };
         let rect = egui::Rect::from_center_size(space.center(), size * scale);
         let painter = ui.painter_at(space);
         let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
@@ -819,6 +836,18 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         lock(&self.devices).stop_all();
+    }
+}
+
+/// How much to enlarge the mirror's picture so that one pixel of the remote
+/// screen takes one pixel of this one. The picture may be smaller than the
+/// remote screen, and this screen may count several pixels to a point.
+fn actual_scale(row: &Row, picture_width: f32, pixels_per_point: f32) -> f32 {
+    match row.status {
+        Status::Connected { width, .. } if picture_width > 0.0 && pixels_per_point > 0.0 => {
+            width as f32 / picture_width / pixels_per_point
+        }
+        _ => 1.0,
     }
 }
 

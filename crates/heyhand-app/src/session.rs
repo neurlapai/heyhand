@@ -150,18 +150,26 @@ impl Session {
         (self.repaint)();
     }
 
+    /// Turns down a call made during a pause, and shows the user that it was.
+    fn refused(&self, name: &str, input: &Value) -> anyhow::Error {
+        lock(&self.view).log(format!("{} refused: control is paused", describe(name, input)), true);
+        (self.repaint)();
+        anyhow!("agent control is paused in Heyhand")
+    }
+
     /// Runs one of the AI's tool calls and records it for the window.
     pub fn run_tool(&self, name: &str, input: &Value) -> Result<Output> {
         // Reject calls made during a pause even if an earlier command is still finishing.
         if self.paused() {
-            return Err(anyhow!("agent control is paused in Heyhand"));
+            return Err(self.refused(name, input));
         }
         let mut slot = lock(&self.computer);
         if self.stop.load(Ordering::Relaxed) {
             return Err(anyhow!("the app is not connected to a remote computer"));
         }
         if self.paused() {
-            return Err(anyhow!("agent control is paused in Heyhand"));
+            drop(slot);
+            return Err(self.refused(name, input));
         }
         let result = (|| {
             let computer = match &mut *slot {
