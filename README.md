@@ -415,7 +415,15 @@ cargo run -p heyhand-release -- keygen --out ~/heyhand-release.key
 # put the line it prints into crates/heyhand-update/release-key.txt and commit that
 ```
 
-For each release, raise `version` in `Cargo.toml`, build the two apps for each
+Then give the secret half to the repository as the secret
+`HEYHAND_RELEASE_KEY` (the one line of the key file). From then on a release
+is made by raising `version` in `Cargo.toml` and merging into `prod`: the
+Release workflow builds for Linux, Windows and macOS, signs the manifest and
+publishes the GitHub release `v<version>`. It refuses a version that is
+already released. Without the secret it only attaches the builds to its run.
+The macOS apps it makes are signed ad hoc, not with a certificate.
+
+By hand, it is the same steps. Raise `version` in `Cargo.toml`, build the two apps for each
 system and name the files `heyhand-PRODUCT-OS-ARCH`: `.exe` on Windows, and on
 macOS the signed and notarized app zipped with
 `ditto -c -k --keepParent "Heyhand Agent.app" heyhand-agent-macos-aarch64.zip`.
