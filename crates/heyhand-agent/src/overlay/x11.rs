@@ -446,15 +446,17 @@ fn along(at: i32, screen: i32, picture: u32) -> i32 {
 ///
 /// `aimed` is where the controller last sent the pointer and how long ago,
 /// `pointer` where the desktop says it is. The pointer is the controller's
-/// from when it is sent somewhere until a hand moves it away. And the area
-/// takes presses only once the pointer has come close, so that the
-/// controller's click goes through it even when it comes right after the move.
+/// for as long as it is where the controller sent it, wherever that is, and
+/// a hand's once it has left that place. Sent to the area itself, it is the
+/// controller's also for the moment before the desktop says that it arrived.
+/// And the area takes presses only once the pointer has come close, so that
+/// the controller's click goes through it even when it comes right after the move.
 fn a_hands(area: [i32; 4], aimed: Option<((i32, i32), Duration)>, pointer: Option<(i32, i32)>) -> bool {
     let [ax, ay, w, h] = area;
     let on_it = |(x, y): (i32, i32), by: i32| x >= ax - by && x < ax + w + by && y >= ay - by && y < ay + h + by;
     let theirs = aimed.is_some_and(|((x, y), ago)| {
-        let stayed = pointer.is_none_or(|at| (at.0 - x).abs() <= NEAR && (at.1 - y).abs() <= NEAR);
-        on_it((x, y), NEAR) && (ago < AIMING || stayed)
+        let there = pointer.is_some_and(|at| (at.0 - x).abs() <= NEAR && (at.1 - y).abs() <= NEAR);
+        there || (on_it((x, y), NEAR) && (ago < AIMING || pointer.is_none()))
     });
     !theirs && pointer.is_none_or(|at| on_it(at, AROUND))
 }
@@ -717,6 +719,10 @@ mod tests {
         assert!(!a_hands(area, Some((on_it, long)), Some(on_it)));
         // A hand moves it from where the controller left it, to the button.
         assert!(a_hands(area, Some((on_it, long)), Some((1700, 80))));
+        // The controller leaves it just beside the message: its next click there goes through too.
+        let beside = (1860, 140);
+        assert!(!a_hands(area, Some((beside, long)), Some(beside)));
+        assert!(a_hands(area, Some((beside, long)), Some((1860, 100))));
         // A desktop that does not say where the pointer is.
         assert!(a_hands(area, Some((away, long)), None));
         assert!(!a_hands(area, Some((on_it, long)), None));
