@@ -1,0 +1,216 @@
+# Desktop guide
+
+[Back to Heyhand](../README.md) · [Quick start](../README.md#quick-start) · [MCP and CLI](cli.md)
+
+## Platforms
+
+Install Heyhand where you use your AI and Heyhand Agent on the desktop you
+want it to control. The apps connect directly, without a relay. On a trusted
+network, the controller must be able to reach the Agent’s address and port
+(default TCP `7890`). For separate networks, use a VPN or an
+[SSH tunnel](cli.md#console-host).
+
+Heyhand uses egui and requires OpenGL. The Linux Agent needs the PipeWire
+runtime library (`libpipewire-0.3`). The app and Agent can run on different
+operating systems. Windows-to-Linux and Linux-to-Windows control have both been tested.
+
+### macOS
+
+Use an Apple silicon Mac. Open each downloaded disk image (`.dmg`) and drag
+the app to **Applications**. The released apps are signed and notarized by
+Apple. In **System Settings → Privacy & Security**, grant
+Heyhand Agent **Screen & System Audio Recording** for screen access and the
+input permission requested by the app. This is **System & App Protection
+Override** on macOS 27.3 and later or **Accessibility** on earlier versions.
+The Agent provides a shortcut to each missing permission. Pairing details
+appear once the permissions are granted.
+
+The Agent controls the main display. Keyboard shortcuts use US key positions.
+Text input uses characters, so an app’s autocorrection can change it.
+Testing covered macOS 27.3 on Apple silicon at 1× scaling. Retina scaling,
+the lock screen and older macOS releases remain untested.
+
+### Windows
+
+Run the Agent executable in the signed-in desktop session on 64-bit Windows 10
+or later. If Windows Firewall prompts you, allow access only on the network
+you intend to use. Windows may warn about unsigned builds.
+
+The Agent controls the primary monitor. Windows can silently ignore input to
+elevated windows when the Agent runs with fewer privileges. The lock screen
+and UAC prompts are outside its control. The refusal message on those screens
+has not been verified. Text entry is limited to about 30 characters per second
+because some programs lose input at higher speeds.
+
+Testing covered Windows 11 with one monitor at 100% scaling. Higher scaling,
+multiple displays, video and protected content remain untested. The client
+keeps its MCP secret and saved pairing under `%APPDATA%\heyhand`, protected
+by the user’s folder permissions.
+
+### Linux
+
+**X11** exposes the full X screen. On **GNOME Wayland**, the Agent requests
+access through the desktop’s RemoteDesktop portal.
+
+1. Choose the screen to share.
+2. Enable **Allow Remote Interaction** and select **Share**.
+3. Select **Remember This Selection** if you want the desktop to reuse your choice.
+
+Only the selected screen is shared. You can stop sharing in the desktop’s
+indicator and use **Share again** in the Agent to reconnect.
+
+Testing covered GNOME 50 in a headless container at 100% and 200% scaling
+and on an Ubuntu 26.04 desktop with two monitors at 100%. KDE remains untested. A Wayland session without a
+RemoteDesktop portal cannot provide full desktop control. Running
+`heyhand-host --x11` in a Wayland session reaches only XWayland applications.
+
+**Keyboard layouts.** On Wayland, the active layout must contain every
+character you type. The Agent rejects text it knows it cannot enter. On
+GNOME, switch layouts with `super+space` if prompted. On other desktops with
+several layouts, the Agent may be unable to detect the active one, and the
+desktop can silently drop characters. Shortcuts such as `ctrl+c` use physical
+key positions.
+
+## Pairing
+
+Follow the [four setup steps](../README.md#quick-start). Each code works
+once. The Agent hides the code while a controller is connected. Use
+**Settings → Pair another computer** to generate a new one during a session.
+
+The initial exchange uses SPAKE2 and binds the pairing to the TLS certificate.
+Heyhand saves the Agent’s certificate fingerprint and a secret token. On later
+connections it verifies the fingerprint, and the Agent checks the token.
+The app remembers the computer and reconnects without another code.
+
+After five failed attempts the code changes and the Agent locks pairing for
+one minute. Further lockouts double up to an hour. Close the Agent when you
+aren’t using it on an untrusted network.
+
+### Optional password
+
+Choose **Settings → Set a password** on the Agent to connect without reading a
+new code. Enter the password in **Code or password**. Use at least eight
+characters including at least one non-digit. The password uses the same
+pairing exchange and lockout as the code. Failed attempts never change it.
+
+The Agent stores the password in a user-only file named `password` beside its
+certificate. The console host reads the equivalent file in its state folder.
+You cannot view or change the password during a connection. **Forget all
+computers** leaves the password in place. Change or remove it separately if
+someone else might know it.
+
+### Pairing links and MCP credentials
+
+- **Copy pairing link** produces a reusable `heyhand://` URL containing the
+  certificate fingerprint and token. Paste it into the app’s address field
+  or use it with the [CLI](cli.md). Anyone with that link and network access
+  to the Agent can control the desktop. **Forget all computers** closes
+  connections, rotates the link and revokes saved pairings.
+- **Connect your AI** provides a local MCP URL. It persists across restarts.
+  The last part is a secret. Keep it, copied commands and shell history private.
+  The setup command requires the corresponding CLI (`codex`, `claude` or
+  `agy`). For another MCP client, choose **Other MCP client**.
+- Start Heyhand with `--connect` and a pairing URL to add a computer on startup.
+  Use `--mcp-port` to change its local MCP port.
+
+## Access requests
+
+Once paired, you can view the screen. The client shows **Ready** and the Agent
+shows **Connected**. Your AI calls `request_access` before it can use the
+computer. Heyhand brings the request to the front, including the selected
+computer, client name and any reason supplied by the AI.
+
+| Choice | Result |
+| --- | --- |
+| **Allow** | Grants this AI control of the selected computer. |
+| **Deny** | Refuses the request and tells the AI you declined. |
+| **Don’t ask again for this computer** followed by **Allow** | Automatically approves future requests for that computer. Re-enable **Ask before AI access** in its menu to restore the prompt. |
+
+The AI client supplies its own name. The name identifies the client in the UI but does not verify its identity.
+Each call waits up to 45 seconds for your answer. If it times out, the AI can
+ask again while the dialog remains open. Unanswered requests expire after ten minutes.
+
+Only one AI controls a computer at a time. If another asks while the current
+AI has made a call in the last minute, Heyhand prompts you even when automatic
+approval is on. Allowing transfers control. After a minute of inactivity,
+automatic approval can transfer control without prompting.
+
+Access ends when the AI calls `release_access`, the MCP session closes, you
+choose **End AI access**, the computer disconnects or 15 minutes pass without
+a call. The Agent returns to **Connected** if the computer is still paired and
+online. Older clients that don’t identify an AI count as controlling from
+their first action.
+
+### Pause or stop
+
+| Where | Action | Effect |
+| --- | --- | --- |
+| Heyhand | **Pause agent** | Blocks new AI commands for the selected session. An action in progress can finish. You can still watch the screen. |
+| Heyhand Agent | **Pause control** or **Pause agent** | Blocks all controllers and pairing, and hides the mirror until a local user resumes. |
+| Heyhand Agent | **Stop control** or **Settings → Quit agent** | Prompts for confirmation before quitting. Closing the window only minimizes it. |
+
+### Several remote computers
+
+Choose **+** beside **Computers** to add another Agent. Select any computer
+to see its screen. Use **Rename** to assign a memorable name or **Forget
+computer → Forget** to remove a saved connection.
+
+One MCP URL covers all paired computers. The AI uses `list_devices` to
+discover names and passes a name as `device` to each tool. With just one
+computer connected, it can omit that parameter.
+
+## On-screen indicators
+
+The Agent shows session duration and connected computers. Its cursor animates
+when a controller acts or requests a screenshot. A continuous screen preview
+alone leaves it at rest.
+
+On supported desktops, the Agent minimizes when control starts. A notice names
+the controller and AI, then shrinks to a pill with **Pause** or **Resume**.
+Press the rest of the pill to reopen the Agent. A glow outlines the main
+screen and a Heyhand pointer follows clicks. Pausing or disconnecting clears
+the glow and pointer. The controller’s clicks pass through the notice.
+
+The computer counts as controlled for five seconds after a controller
+disconnects. A controller that reconnects for each action, as `heyhand-cli`
+does, therefore shows as one continuous session.
+
+| Desktop | Capture and input behavior |
+| --- | --- |
+| Windows 10 version 2004 or later | The system excludes the overlay from captures and the mirror. Physical clicks on the notice stay out of the underlying window. Injected input cannot operate it. |
+| macOS | Captures exclude the overlay. The Agent distinguishes its own posted events from local clicks and consumes local clicks on the notice. |
+| X11 with a compositor | The overlay briefly disappears for AI screenshots but remains visible in the mirror. The Agent distinguishes real input using raw device events. A local click on the notice also reaches the window underneath. |
+| Wayland with XWayland | The overlay is drawn through XWayland on the shared screen and briefly disappears for AI screenshots, as on X11. The notice accepts a press once you move the pointer to it, and lets presses through while the pointer is where the controller put it. The Agent window is not minimized, because Wayland lets no app restore its own window. |
+
+On Wayland without XWayland, X11 without a compositor and older Windows
+versions, the Agent window stays visible instead. Windows overlays cannot appear over the lock
+screen, UAC or a full-screen game. The console host has no overlay.
+
+## Safety
+
+A desktop agent can act through the signed-in user’s apps. A web page or
+notification can also try to misdirect it. Close unrelated accounts, prefer
+a dedicated test desktop or VM for unfamiliar tasks and keep access prompts
+enabled. When using the built-in CLI agent, use `--confirm` to approve input.
+
+The host logs actions but omits typed text. It rejects coordinates outside
+the screen, excessively long holds and very large repeat or scroll counts.
+
+## Updates
+
+Both apps check GitHub Releases on startup and every six hours. Select
+**Update to …** in the window footer to read the notes and choose **Install
+and restart**. The version menu also supports manual checks and **Install
+automatically**, which is off by default.
+
+- A build with a release key checks the manifest signature, version, file
+  size and SHA-256 digest. The replacement must start successfully. A failed
+  update keeps the previous build and reports the problem.
+- The Agent waits for five minutes of inactivity after the last action or AI
+  screenshot. Automatic client updates also wait five minutes after the last
+  AI call. A connected client reconnects with the same pairing after an Agent
+  restart. Enable automatic installation for unattended Agent updates.
+- On macOS, run the application from a writable folder. Updates replace the
+  app bundle. Windows and Linux replace the executable in place.
+- A build without an embedded release key cannot update itself. See
+  [publishing a release](RELEASING.md).

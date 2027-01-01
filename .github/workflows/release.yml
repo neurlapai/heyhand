@@ -2,7 +2,7 @@
 # prod, and publishes the builds as the GitHub release `v<version>`, where
 # installed copies look for updates. The version is the one in Cargo.toml.
 #
-# Publishing needs the release key (see "Publishing a release" in the README):
+# Publishing needs the release key (see docs/RELEASING.md):
 #   - its public half in crates/heyhand-update/release-key.txt
 #   - its secret half in the repository secret HEYHAND_RELEASE_KEY
 # Without the secret the builds are only attached to the run.
