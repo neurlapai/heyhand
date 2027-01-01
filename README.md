@@ -83,12 +83,20 @@ Binaries are in `target/release/`. For macOS app bundles, run `scripts/bundle-ma
 
 ## Contributing
 
-[Report a bug](https://github.com/neurlapai/heyhand/issues) with both operating
-systems and steps to reproduce it. For code changes, run the
-[checks](docs/development.md#checks) and open a pull request against `dev`.
+[Report a bug](https://github.com/neurlapai/heyhand/issues) or
+[send a pull request](CONTRIBUTING.md) against `dev`. External contributors
+keep their copyright and sign the [Contributor License Agreement](CLA.md)
+for each pull request.
 
 ## License
 
-The Rust workspace declares the [MIT license](Cargo.toml). The bundled
-[font](assets/fonts/OFL.txt), [Lucide icons](assets/brand/ui/LUCIDE-LICENSE)
-and [Lobe icons](assets/brand/ui/LOBE-ICONS-LICENSE) have their own licenses.
+The Heyhand software in this repository is licensed under the
+[Apache License 2.0](LICENSE). You can use it commercially, including in
+paid services. Separate Neurlap products and hosted services have their
+own terms.
+
+See [NOTICE](NOTICE) for credits and the [trademark policy](TRADEMARKS.md)
+for use of the Heyhand and Neurlap names and logos.
+
+The bundled [font](assets/fonts/OFL.txt), [Lucide and Feather icons](assets/brand/ui/LUCIDE-LICENSE)
+and [Lobe icons](assets/brand/ui/LOBE-ICONS-LICENSE) retain their own licenses.

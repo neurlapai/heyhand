@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Combine the project and bundled asset notices for release downloads.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+for file in NOTICE LICENSE assets/fonts/OFL.txt assets/brand/ui/LUCIDE-LICENSE assets/brand/ui/LOBE-ICONS-LICENSE; do
+  printf '%s\n\n' "----- $file -----"
+  cat "$file"
+  printf '\n\n'
+done
