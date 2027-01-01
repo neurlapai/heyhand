@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# On a Mac: packs an app into a disk image with a shortcut to Applications
+# beside it, the usual way to hand out a Mac app.
+# Usage: scripts/dmg-macos "target/macos/Heyhand.app" dist/heyhand-app-macos-aarch64.dmg
+# With HEYHAND_SIGN_IDENTITY set, the image is signed with that certificate.
+set -euo pipefail
+app="$1"
+image="$2"
+name="$(basename "$app" .app)"
+stage="$(mktemp -d)"
+trap 'rm -rf "$stage"' EXIT
+# ditto keeps the app's signature and the notarization proof whole.
+ditto "$app" "$stage/$name.app"
+ln -s /Applications "$stage/Applications"
+rm -f "$image"
+hdiutil create -volname "$name" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$image" >/dev/null
+if [ -n "${HEYHAND_SIGN_IDENTITY:-}" ]; then
+  codesign --force --timestamp --sign "$HEYHAND_SIGN_IDENTITY" "$image"
+fi
+echo "$image"

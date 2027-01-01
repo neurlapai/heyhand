@@ -1,14 +1,12 @@
 //! MCP server: gives any MCP client (Claude Code, Claude Desktop, another
-//! agent) the remote computer as tools. [`serve`] speaks it over stdio, one
-//! JSON-RPC message per line; [`handle`] answers a single message for any
-//! other transport.
+//! agent) the remote computers as tools. [`handle`] answers a single JSON-RPC
+//! message, whatever carried it; the app serves it over HTTP, and
+//! [`crate::bridge`] over stdio by way of the app.
 
-use crate::computer::{Computer, Output, MEMBERS};
+use crate::computer::{Output, MEMBERS};
 use anyhow::Result;
 use base64::Engine;
-use heyhand_core::pairing::Pairing;
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
 
 const PROTOCOL_VERSIONS: [&str; 4] = ["2025-06-18", "2025-11-25", "2025-03-26", "2024-11-05"];
 const INSTRUCTIONS: &str = "Controls a remote computer's screen, mouse and keyboard. Call \
@@ -38,66 +36,6 @@ pub const DEVICE: &str = "device";
 
 /// Runs one tool call for [`handle`].
 pub type Runner<'a> = &'a mut dyn FnMut(&str, &Value) -> Result<Output>;
-
-/// Serves MCP on stdin and stdout until stdin closes.
-pub fn serve(pairing: &Pairing, max_edge: u32) -> Result<()> {
-    // Connect on first use, so the server starts even while the host is down,
-    // and connect again after a lost connection.
-    let mut computer: Option<Computer> = None;
-    // What the AI at the other end of the pipe calls itself, for the agent to show.
-    let who: std::cell::RefCell<Option<String>> = Default::default();
-    let mut run = |name: &str, input: &Value| {
-        // Nobody is here to ask: whoever was given this server may use the computer.
-        if name == REQUEST_ACCESS {
-            let said = input.get(NAME).and_then(Value::as_str);
-            let label = label(said, who.borrow().as_deref());
-            *who.borrow_mut() = label.clone();
-            computer = Some(Computer::connect_as(pairing, max_edge, label.as_deref())?);
-            return Ok(Output::Text("Access granted. Take a screenshot to see the screen.".into()));
-        }
-        if name == RELEASE_ACCESS {
-            computer = None;
-            return Ok(Output::Text("Access released.".into()));
-        }
-        if name == LIST_DEVICES {
-            // This server is given one remote computer, so `device` never matters here.
-            let state = match &computer {
-                Some(computer) => {
-                    let (width, height) = computer.display_size();
-                    format!("connected, screen {width} x {height}")
-                }
-                None => "not connected yet".to_owned(),
-            };
-            return Ok(Output::Text(format!("1 device:\n- {} ({state})", pairing.address())));
-        }
-        let connected = match &mut computer {
-            Some(connected) => connected,
-            None => computer.insert(Computer::connect_as(pairing, max_edge, who.borrow().as_deref())?),
-        };
-        let output = connected.execute(name, input);
-        // A dead connection would fail every later call too; start afresh next time.
-        if output.as_ref().is_err_and(|e| e.to_string().contains("lost the connection")) {
-            computer = None;
-        }
-        output
-    };
-    let stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
-    for line in stdin.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Some(name) = serde_json::from_str::<Value>(&line).ok().as_ref().and_then(client_name) {
-            *who.borrow_mut() = Some(name);
-        }
-        if let Some(reply) = handle_text(&line, &mut run) {
-            writeln!(stdout, "{reply}")?;
-            stdout.flush()?;
-        }
-    }
-    Ok(())
-}
 
 /// What the program that sent this `initialize` message calls itself, in the
 /// words a person knows it by. `None` for any other message, and when it does

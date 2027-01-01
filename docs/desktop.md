@@ -16,7 +16,9 @@ operating systems. Windows-to-Linux and Linux-to-Windows control have both been 
 
 ### macOS
 
-Use an Apple silicon Mac. In **System Settings → Privacy & Security**, grant
+Use an Apple silicon Mac. Open each downloaded disk image (`.dmg`) and drag
+the app to **Applications**. The released apps are signed and notarized by
+Apple. In **System Settings → Privacy & Security**, grant
 Heyhand Agent **Screen & System Audio Recording** for screen access and the
 input permission requested by the app. This is **System & App Protection
 Override** on macOS 27.3 and later or **Accessibility** on earlier versions.
@@ -57,8 +59,8 @@ access through the desktop’s RemoteDesktop portal.
 Only the selected screen is shared. You can stop sharing in the desktop’s
 indicator and use **Share again** in the Agent to reconnect.
 
-Testing covered GNOME 50 in a headless container at 100% and 200% scaling.
-Physical GNOME sessions and KDE remain untested. A Wayland session without a
+Testing covered GNOME 50 in a headless container at 100% and 200% scaling
+and on an Ubuntu 26.04 desktop with two monitors at 100%. KDE remains untested. A Wayland session without a
 RemoteDesktop portal cannot provide full desktop control. Running
 `heyhand-host --x11` in a Wayland session reaches only XWayland applications.
 
@@ -169,14 +171,19 @@ Press the rest of the pill to reopen the Agent. A glow outlines the main
 screen and a Heyhand pointer follows clicks. Pausing or disconnecting clears
 the glow and pointer. The controller’s clicks pass through the notice.
 
+The computer counts as controlled for five seconds after a controller
+disconnects. A controller that reconnects for each action, as `heyhand-cli`
+does, therefore shows as one continuous session.
+
 | Desktop | Capture and input behavior |
 | --- | --- |
 | Windows 10 version 2004 or later | The system excludes the overlay from captures and the mirror. Physical clicks on the notice stay out of the underlying window. Injected input cannot operate it. |
 | macOS | Captures exclude the overlay. The Agent distinguishes its own posted events from local clicks and consumes local clicks on the notice. |
 | X11 with a compositor | The overlay briefly disappears for AI screenshots but remains visible in the mirror. The Agent distinguishes real input using raw device events. A local click on the notice also reaches the window underneath. |
+| Wayland with XWayland | The overlay is drawn through XWayland on the shared screen and briefly disappears for AI screenshots, as on X11. The notice accepts a press once you move the pointer to it, and lets presses through while the pointer is where the controller put it. The Agent window is not minimized, because Wayland lets no app restore its own window. |
 
-On Wayland, X11 without a compositor and older Windows versions, the Agent
-window stays visible instead. Windows overlays cannot appear over the lock
+On Wayland without XWayland, X11 without a compositor and older Windows
+versions, the Agent window stays visible instead. Windows overlays cannot appear over the lock
 screen, UAC or a full-screen game. The console host has no overlay.
 
 ## Safety

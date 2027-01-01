@@ -43,6 +43,10 @@ struct Activity {
     /// The connections something acts through, each with what it is called
     /// if the other side said. A connection that only watches is not one.
     acting: Vec<(String, Option<String>)>,
+    /// The ones that closed a moment ago, with when. They still count as
+    /// control for [`LINGER`], so a controller that connects anew for each
+    /// thing it does shows as one stay and not as a flicker.
+    left: Vec<(String, Option<String>, Instant)>,
     /// When control began, while there is any.
     since: Option<Instant>,
     gesture: Gesture,
@@ -89,7 +93,8 @@ impl Activity {
     /// nothing does, also when computers are connected and only watch.
     fn controllers(&self) -> Option<String> {
         let mut seen: Vec<(&str, Option<&str>)> = Vec::new();
-        for (peer, name) in &self.acting {
+        let left = self.left.iter().map(|(peer, name, _)| (peer, name));
+        for (peer, name) in self.acting.iter().map(|(peer, name)| (peer, name)).chain(left) {
             match seen.iter_mut().find(|(address, _)| *address == computer(peer)) {
                 Some((_, known)) => *known = known.or(name.as_deref()),
                 None => seen.push((computer(peer), name.as_deref())),
@@ -105,8 +110,24 @@ impl Activity {
         Some(named(&described)).filter(|who| !who.is_empty())
     }
 
+    /// Lets go of the controllers that closed [`LINGER`] or longer before `now`.
+    fn expire(&mut self, now: Instant) {
+        let was_controlled = self.controllers().is_some();
+        let mut index = 0;
+        while index < self.left.len() {
+            if now.saturating_duration_since(self.left[index].2) < LINGER {
+                index += 1;
+                continue;
+            }
+            let (peer, name, _) = self.left.remove(index);
+            let who = name.unwrap_or_else(|| computer(&peer).to_owned());
+            self.note(format!("{who} no longer controls this computer"), false);
+        }
+        self.settle(was_controlled);
+    }
+
     fn on_event(&mut self, event: Event) {
-        let was_controlled = !self.acting.is_empty();
+        let was_controlled = self.controllers().is_some();
         match event {
             // A controlling app holds several connections: report the computer once.
             Event::Connected { peer, controller } => {
@@ -115,7 +136,15 @@ impl Activity {
                 }
                 // A connection that names who acts through it is control from its first moment.
                 if let Some(name) = controller {
-                    self.note(format!("{name} took control from {}", computer(&peer)), false);
+                    // The same one back within a moment never left.
+                    let back = self
+                        .left
+                        .iter()
+                        .position(|(p, n, _)| computer(p) == computer(&peer) && n.as_deref() == Some(name.as_str()));
+                    match back {
+                        Some(index) => drop(self.left.remove(index)),
+                        None => self.note(format!("{name} took control from {}", computer(&peer)), false),
+                    }
                     self.acting.push((peer.clone(), Some(name)));
                 }
                 self.peers.push(peer);
@@ -126,8 +155,7 @@ impl Activity {
                 }
                 if let Some(index) = self.acting.iter().position(|(p, _)| *p == peer) {
                     let (_, name) = self.acting.remove(index);
-                    let who = name.unwrap_or_else(|| computer(&peer).to_owned());
-                    self.note(format!("{who} no longer controls this computer"), false);
+                    self.left.push((peer.clone(), name, Instant::now()));
                 }
                 if !self.has(&peer) {
                     self.note(format!("{} disconnected", computer(&peer)), false);
@@ -140,6 +168,7 @@ impl Activity {
                     self.acted = Some(Instant::now());
                     // A controller that does not say who acts still controls once it does.
                     if !self.acting.iter().any(|(p, _)| *p == peer) && self.peers.contains(&peer) {
+                        self.left.retain(|(p, name, _)| computer(p) != computer(&peer) || name.is_some());
                         self.acting.push((peer, None));
                     }
                 }
@@ -159,6 +188,11 @@ impl Activity {
                 self.note(format!("Too many wrong tries: no code or password is accepted for {minutes} min"), true)
             }
         }
+        self.settle(was_controlled);
+    }
+
+    /// Brings the timer, the indicator and the window in line with who controls now.
+    fn settle(&mut self, was_controlled: bool) {
         let who = self.controllers();
         if who.is_none() {
             self.since = None;
@@ -170,7 +204,9 @@ impl Activity {
         if let Some(ctx) = &self.ctx {
             // The screen itself now says that it is controlled: the window
             // gets out of the controller's way. Pressing the message brings it back.
-            if !was_controlled && who.is_some() && self.overlay.shows_message() {
+            // Not in a Wayland session, which lets no program bring its own window back.
+            let returns = !heyhand_host::asks_before_starting();
+            if !was_controlled && who.is_some() && self.overlay.shows_message() && returns {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
             ctx.request_repaint();
@@ -193,6 +229,9 @@ fn named(computers: &[String]) -> String {
     }
 }
 
+/// How long the screen keeps saying it is controlled after a controller's connection closes.
+const LINGER: Duration = Duration::from_secs(5);
+
 /// How long after a controller's last action the computer still counts as in use.
 const IN_USE: Duration = Duration::from_secs(5 * 60);
 
@@ -202,9 +241,20 @@ fn lock(activity: &Mutex<Activity>) -> MutexGuard<'_, Activity> {
 
 fn start(activity: &Arc<Mutex<Activity>>) -> Result<Arc<Server>, String> {
     let events = activity.clone();
-    let server = Server::start(Config::default(), move |event| lock(&events).on_event(event))
-        .map(Arc::new)
-        .map_err(|error| format!("{error:#}"))?;
+    let server = Server::start(Config::default(), move |event| {
+        let closing = matches!(event, Event::Disconnected { .. });
+        lock(&events).on_event(event);
+        // Nothing else happens when the moment is over: come back for it.
+        if closing && !lock(&events).left.is_empty() {
+            let later = events.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(LINGER + Duration::from_millis(50));
+                lock(&later).expire(Instant::now());
+            });
+        }
+    })
+    .map(Arc::new)
+    .map_err(|error| format!("{error:#}"))?;
     // The message on the screen has a button of its own for pausing, and
     // pressing the rest of it brings this window back.
     let overlay = lock(activity).overlay.clone();
@@ -1028,11 +1078,15 @@ mod tests {
         assert_eq!(activity.controllers().as_deref(), Some("192.168.1.5 using Claude Code"));
         let since = activity.since.unwrap();
         activity.on_event(Event::Disconnected { peer: "192.168.1.5:50001".into() });
+        // The screen says so a moment longer, in case it comes straight back.
+        assert_eq!(activity.controllers().as_deref(), Some("192.168.1.5 using Claude Code"));
+        activity.expire(Instant::now() + LINGER);
         assert!(activity.controllers().is_none() && activity.since.is_none());
         assert_eq!(activity.computers(), ["192.168.1.5"], "still connected through the other one");
         activity.on_event(Event::Connected { peer: "192.168.1.5:50002".into(), controller: Some("Codex".into()) });
         assert!(activity.since.unwrap() >= since);
         activity.on_event(Event::Disconnected { peer: "192.168.1.5:50002".into() });
+        activity.expire(Instant::now() + LINGER);
         activity.on_event(Event::Disconnected { peer: "192.168.1.5:50000".into() });
         let lines: Vec<&str> = activity.log.iter().map(|l| l.text.as_str()).collect();
         assert_eq!(
@@ -1046,6 +1100,32 @@ mod tests {
                 "192.168.1.5 disconnected"
             ]
         );
+    }
+
+    #[test]
+    fn a_controller_that_connects_anew_for_each_thing_stays_one_controller() {
+        let mut activity = Activity::default();
+        let command = |port: u16| Event::Connected {
+            peer: format!("192.168.1.5:{port}"),
+            controller: Some("heyhand-cli".into()),
+        };
+        activity.on_event(command(50000));
+        let since = activity.since.unwrap();
+        for port in 50000..50003 {
+            activity.on_event(Event::Disconnected { peer: format!("192.168.1.5:{port}") });
+            assert_eq!(activity.controllers().as_deref(), Some("192.168.1.5 using heyhand-cli"));
+            // Not long enough ago to count as gone.
+            activity.expire(Instant::now());
+            assert!(activity.controllers().is_some());
+            activity.on_event(command(port + 1));
+            assert_eq!(activity.since, Some(since), "one stay, timed from its start");
+        }
+        activity.on_event(Event::Disconnected { peer: "192.168.1.5:50003".into() });
+        activity.expire(Instant::now() + LINGER);
+        assert!(activity.controllers().is_none() && activity.since.is_none());
+        let said = |text: &str| activity.log.iter().filter(|line| line.text == text).count();
+        assert_eq!(said("heyhand-cli took control from 192.168.1.5"), 1);
+        assert_eq!(said("heyhand-cli no longer controls this computer"), 1);
     }
 
     #[test]
@@ -1068,6 +1148,7 @@ mod tests {
         assert!(activity.gesture.active());
         assert_eq!(activity.controllers().as_deref(), Some("10.0.0.2"));
         activity.on_event(Event::Disconnected { peer: "10.0.0.2:1".into() });
+        activity.expire(Instant::now() + LINGER);
         assert!(!activity.gesture.active() && activity.controllers().is_none());
         assert_eq!(activity.log.len(), 3);
         assert_eq!(activity.log[0].text, "Press ctrl+s");

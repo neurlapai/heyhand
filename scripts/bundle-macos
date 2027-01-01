@@ -7,7 +7,11 @@
 # for the permissions again. To keep them, sign with a certificate of yours:
 #   HEYHAND_SIGN_IDENTITY='Apple Development: ...' scripts/bundle-macos
 # (`security find-identity -v -p codesigning` lists them.)
+# For apps that others download, sign with a Developer ID certificate and set
+# HEYHAND_HARDENED=1: Apple notarizes only apps signed that way.
 set -euo pipefail
+hardened=()
+if [ -n "${HEYHAND_HARDENED:-}" ]; then hardened=(--options runtime --timestamp); fi
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 cargo build --release -p heyhand-app -p heyhand-agent
@@ -45,7 +49,7 @@ bundle() { # NAME EXECUTABLE IDENTIFIER ICON
 </dict>
 </plist>
 PLIST
-  codesign --force --sign "${HEYHAND_SIGN_IDENTITY:--}" "$app"
+  codesign --force ${hardened[@]+"${hardened[@]}"} --sign "${HEYHAND_SIGN_IDENTITY:--}" "$app"
   echo "$app"
 }
 bundle "Heyhand" heyhand ai.neurlap.heyhand app

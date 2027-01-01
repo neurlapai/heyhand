@@ -20,6 +20,18 @@ cargo run -p heyhand-release -- keygen --out ~/heyhand-release.key
 2. Set the GitHub Actions secret `HEYHAND_RELEASE_KEY` to the **private**
    line in the key file. Keep the key file out of source control.
 
+To sign the macOS apps with a Developer ID certificate and have Apple
+notarize them, also set these secrets. Without them the macOS builds are
+signed ad hoc.
+
+| Secret | Value |
+| --- | --- |
+| `MACOS_CERTIFICATE` | The *Developer ID Application* certificate with its key, exported from Keychain Access as a `.p12` and encoded with `base64 -i certificate.p12` |
+| `MACOS_CERTIFICATE_PASSWORD` | The password of that `.p12` |
+| `APPLE_ID` | The Apple account that notarizes |
+| `APPLE_TEAM_ID` | Its team, the ten characters in the certificate's name |
+| `APPLE_APP_PASSWORD` | An app-specific password for that account, from account.apple.com |
+
 ## Release workflow
 
 1. Increase the workspace version in [Cargo.toml](../Cargo.toml). The
@@ -30,9 +42,10 @@ cargo run -p heyhand-release -- keygen --out ~/heyhand-release.key
    builds, `heyhand-update.json` and `heyhand-update.json.sig`.
 
 The workflow builds Linux x86-64, Windows x86-64 and macOS Apple silicon.
-It signs the update manifest for the two desktop apps. The macOS bundles
-use ad hoc code signing. Without the signing secret the workflow uploads
-build artifacts only. A manual workflow dispatch also builds without
+It signs the update manifest for the two desktop apps. Each macOS app is
+published twice: as a `.zip`, which installed copies update from, and as a
+disk image (`.dmg`) to download and install from. Without the release key
+secret the workflow uploads build artifacts only. A manual workflow dispatch also builds without
 publishing.
 
 ## Manual release

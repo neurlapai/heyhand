@@ -20,9 +20,42 @@ const SESSION: &str = "Mcp-Session-Id";
 /// The most sessions remembered. An AI program opens one each time it starts.
 const SESSIONS_MAX: usize = 256;
 
-/// What the program behind each MCP session calls itself. The entry under the
-/// empty id is for programs that do not send the id back: the latest to say hello.
-type Sessions = Arc<Mutex<HashMap<String, Option<String>>>>;
+/// The MCP sessions given out, each with what the program behind it calls
+/// itself, and the order they began in.
+#[derive(Default)]
+struct Book {
+    known: HashMap<String, (u64, Option<String>)>,
+    begun: u64,
+}
+
+type Sessions = Arc<Mutex<Book>>;
+
+impl Book {
+    /// Notes a session that begins, letting go of the oldest when there are too many.
+    fn begin(&mut self, id: String, client: Option<String>) {
+        if self.known.len() >= SESSIONS_MAX {
+            if let Some(oldest) = self.known.iter().min_by_key(|(_, (order, _))| *order).map(|(id, _)| id.clone()) {
+                self.known.remove(&oldest);
+            }
+        }
+        self.begun += 1;
+        self.known.insert(id, (self.begun, client));
+    }
+
+    /// Whose message this is. A tool call is only taken in a session given
+    /// out here: access to a remote computer belongs to one session, so a
+    /// call that names none, or one of its own making, is nobody's. The
+    /// refusals are the ones MCP gives them, as HTTP statuses.
+    fn caller(&self, given: Option<&str>, tool_call: bool) -> Result<devices::Caller, u16> {
+        match given.and_then(|id| Some((id, self.known.get(id)?))) {
+            Some((id, (_, client))) => Ok(devices::Caller { session: id.to_owned(), client: client.clone() }),
+            None if !tool_call => Ok(devices::Caller { session: String::new(), client: None }),
+            // The program has to say hello again.
+            None if given.is_some() => Err(404),
+            None => Err(400),
+        }
+    }
+}
 
 /// Starts the server and returns the URL to give to an AI.
 pub fn start(port: u16, token: &str, target: Target) -> Result<String> {
@@ -55,7 +88,7 @@ fn answer(mut request: Request, path: &str, target: &Target, sessions: &Sessions
     } else if *request.method() == Method::Delete {
         // The AI program is closing its session: what it held is given back.
         if let Some(id) = &given {
-            session::lock(sessions).remove(id);
+            session::lock(sessions).known.remove(id);
             session::lock(target).forget_caller(id);
         }
         plain(200, "")
@@ -67,35 +100,34 @@ fn answer(mut request: Request, path: &str, target: &Target, sessions: &Sessions
             Err(_) => plain(400, "unreadable body"),
             Ok(_) => {
                 // A hello starts a session, and says what the program is called.
-                let hello = serde_json::from_str::<Value>(&body)
-                    .ok()
-                    .filter(|message| message.get("method").and_then(Value::as_str) == Some("initialize"));
-                let started = hello.as_ref().and_then(|message| {
+                let message = serde_json::from_str::<Value>(&body).ok();
+                let method = message.as_ref().and_then(|message| message.get("method")).and_then(Value::as_str);
+                let started = message.as_ref().filter(|_| method == Some("initialize")).and_then(|message| {
                     let id = new_session()?;
-                    let name = mcp::client_name(message);
-                    let mut sessions = session::lock(sessions);
-                    if sessions.len() >= SESSIONS_MAX {
-                        sessions.clear();
-                    }
-                    sessions.insert(id.clone(), name.clone());
-                    sessions.insert(String::new(), name);
+                    session::lock(sessions).begin(id.clone(), mcp::client_name(message));
                     Some(id)
                 });
-                let id = started.clone().or(given).unwrap_or_default();
-                let client = session::lock(sessions).get(&id).cloned().flatten();
-                let caller = devices::Caller { session: id, client };
-                let reply = mcp::handle_text(&body, &mut |name, input| devices::run_tool(target, &caller, name, input));
-                match reply {
-                    Some(reply) => {
-                        let response = Response::from_string(reply.to_string())
-                            .with_header(header("Content-Type", "application/json"));
-                        match &started {
-                            Some(id) => response.with_header(header(SESSION, id)).boxed(),
-                            None => response.boxed(),
+                let id = started.as_deref().or(given.as_deref());
+                let caller = session::lock(sessions).caller(id, method == Some("tools/call"));
+                match caller {
+                    Err(400) => plain(400, "a tool call needs the Mcp-Session-Id given in answer to initialize"),
+                    Err(status) => plain(status, "unknown session: initialize again"),
+                    Ok(caller) => {
+                        let reply =
+                            mcp::handle_text(&body, &mut |name, input| devices::run_tool(target, &caller, name, input));
+                        match reply {
+                            Some(reply) => {
+                                let response = Response::from_string(reply.to_string())
+                                    .with_header(header("Content-Type", "application/json"));
+                                match &started {
+                                    Some(id) => response.with_header(header(SESSION, id)).boxed(),
+                                    None => response.boxed(),
+                                }
+                            }
+                            // A notification: accepted, nothing to say.
+                            None => Response::empty(202).boxed(),
                         }
                     }
-                    // A notification: accepted, nothing to say.
-                    None => Response::empty(202).boxed(),
                 }
             }
         }
@@ -132,7 +164,34 @@ fn new_session() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_local;
+    use super::{is_local, Book, SESSIONS_MAX};
+
+    #[test]
+    fn a_tool_call_is_only_taken_in_a_session_given_out_here() {
+        let mut book = Book::default();
+        book.begin("abc".into(), Some("Codex".into()));
+        let caller = book.caller(Some("abc"), true).unwrap();
+        assert_eq!((caller.session.as_str(), caller.client.as_deref()), ("abc", Some("Codex")));
+        // No session, or one of the program's own making: nobody's call.
+        assert_eq!(book.caller(None, true).err(), Some(400));
+        assert_eq!(book.caller(Some("made-up"), true).err(), Some(404));
+        assert_eq!(book.caller(Some(""), true).err(), Some(404));
+        // What uses no remote computer is answered all the same, as nobody in particular.
+        let anyone = book.caller(None, false).unwrap();
+        assert!(anyone.session.is_empty() && anyone.client.is_none());
+        assert!(book.caller(Some("made-up"), false).unwrap().session.is_empty());
+    }
+
+    #[test]
+    fn too_many_sessions_push_out_the_oldest_only() {
+        let mut book = Book::default();
+        for n in 0..=SESSIONS_MAX {
+            book.begin(format!("s{n}"), None);
+        }
+        assert_eq!(book.known.len(), SESSIONS_MAX);
+        assert_eq!(book.caller(Some("s0"), true).err(), Some(404));
+        assert!(book.caller(Some("s1"), true).is_ok() && book.caller(Some(&format!("s{SESSIONS_MAX}")), true).is_ok());
+    }
 
     #[test]
     fn only_this_machine_is_a_local_origin() {

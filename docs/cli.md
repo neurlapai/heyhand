@@ -62,20 +62,29 @@ use **Forget all computers** on the Agent or restart the console host with
 
 ## MCP over stdio
 
-> [!WARNING]
-> The console server grants access without a confirmation dialog. Give the
-> pairing link only to a trusted client. For interactive approvals, use
-> [Connect your AI](../README.md#quick-start) in the desktop app.
+AI clients and plugins that start their tools as a command use `heyhand mcp`
+instead of the MCP URL. It is a bridge to the Heyhand app running on the same
+computer. It finds the app by itself, so there is no URL or pairing link to
+copy, and the app's rules apply unchanged: every paired computer is
+available, and you approve each [access request](desktop.md#access-requests).
 
-`heyhand-cli mcp` serves one computer over standard input and output. With
-`HEYHAND_REMOTE` set, register it with Claude Code as follows. Replace the
-executable path with the absolute path on your system.
+Replace the executable path with the absolute path on your system.
 
 ```sh
-claude mcp add heyhand -e HEYHAND_REMOTE="$HEYHAND_REMOTE" -- /path/to/heyhand-cli mcp
+claude mcp add heyhand -- /path/to/heyhand mcp
+# on macOS: "/Applications/Heyhand.app/Contents/MacOS/heyhand" mcp
 ```
 
-This stores the pairing link in the client configuration. Keep it private.
+While the app is closed, the tools report that Heyhand has to be opened.
+When the AI client exits, its access ends at once. `heyhand-cli mcp` is the
+same bridge for installations with only the command-line tools. Neither
+command accepts a pairing link or reaches a remote computer on its own.
+
+> [!WARNING]
+> The other `heyhand-cli` commands are for developers and automation. They
+> connect straight to the remote computer with the pairing link you give
+> them, without an approval prompt. Give a pairing link only to a client you
+> trust with that computer.
 
 ## Run a task with Claude
 

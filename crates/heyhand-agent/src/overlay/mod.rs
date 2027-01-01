@@ -53,6 +53,9 @@ pub(crate) struct State {
     showing: AtomicBool,
     /// The system leaves the indicator out of screen captures by itself.
     left_out: AtomicBool,
+    /// Held while the indicator is put on the screen or taken off it, so
+    /// that `showing` is not asked in the middle of that.
+    drawing: Mutex<()>,
 }
 
 /// What the message and the watch on the mouse tell each other.
@@ -131,9 +134,9 @@ impl Overlay {
         #[cfg(target_os = "macos")]
         let able = macos::start(overlay.0.clone());
         // A Wayland session gives a program no window that stays above the
-        // others and lets clicks through, so there the agent's window stays in view.
+        // others and lets clicks through; its X server does.
         #[cfg(all(unix, not(target_os = "macos")))]
-        let able = !heyhand_host::asks_before_starting() && x11::start(overlay.0.clone());
+        let able = x11::start(overlay.0.clone());
         overlay.0.able.store(able, Ordering::Relaxed);
         overlay.0.left_out.store(cfg!(any(windows, target_os = "macos")), Ordering::Relaxed);
         overlay
@@ -185,6 +188,8 @@ impl Overlay {
             return;
         }
         state.concealing.fetch_add(1, Ordering::Relaxed);
+        // What was being put on the screen just now is on it after this, and nothing more is put there.
+        drop(state.drawing.lock().unwrap_or_else(|e| e.into_inner()));
         let asked = Instant::now();
         let mut waited = false;
         while state.showing.load(Ordering::Relaxed) && asked.elapsed() < CONCEAL_WAIT {
@@ -192,7 +197,10 @@ impl Overlay {
             waited = true;
         }
         if waited {
-            // The windows are gone; whatever draws the screen needs a moment to show it without them.
+            // The windows are gone; what is captured has to show the screen without them.
+            #[cfg(all(unix, not(target_os = "macos")))]
+            x11::cleared();
+            #[cfg(not(all(unix, not(target_os = "macos"))))]
             std::thread::sleep(CONCEAL_SETTLE);
         }
     }

@@ -24,7 +24,8 @@ use pw::spa;
 use std::cell::Cell;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -39,8 +40,6 @@ const LAYOUT_FRESH: Duration = Duration::from_secs(1);
 const SHIFT_R: u32 = 0xffe2;
 const DRAG_STEPS: i32 = 12;
 const DRAG_STEP_GAP: Duration = Duration::from_millis(8);
-/// How long the person at the computer has to answer the desktop's question.
-const ANSWER: Duration = Duration::from_secs(120);
 /// How long the first picture may take once sharing is allowed.
 const FIRST_FRAME: Duration = Duration::from_secs(10);
 /// The desktop sends a picture when the screen changes. A capture this soon
@@ -83,6 +82,10 @@ struct Shot {
 struct Screen {
     shot: Mutex<Shot>,
     news: Condvar,
+    /// Kept apart from the picture, which is held for as long as one is copied.
+    sight: Mutex<Sight>,
+    /// No more pictures will come.
+    over: AtomicBool,
 }
 
 impl Screen {
@@ -90,10 +93,46 @@ impl Screen {
         self.shot.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn sight(&self) -> MutexGuard<'_, Sight> {
+        self.sight.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn end(&self, why: String) {
         self.lock().ended.get_or_insert(why);
+        self.over.store(true, Ordering::Relaxed);
         self.news.notify_all();
     }
+}
+
+/// What is known of the shared screen, for whoever draws on it: the agent
+/// marks a controlled screen there, and has to know which screen that is and
+/// where the pointer is on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sight {
+    /// How wide and high the picture of the screen is, in its pixels.
+    pub size: (u32, u32),
+    /// Where the desktop says the screen is among its screens, and how large
+    /// there. On a scaled display these are not pixels of the picture.
+    pub place: Option<(i32, i32)>,
+    pub layout: Option<(i32, i32)>,
+    /// Where the desktop says the pointer is, in pixels of the picture. Not every desktop says.
+    pub pointer: Option<(i32, i32)>,
+    /// Where the controller last sent the pointer, and when.
+    pub aimed: Option<((i32, i32), Instant)>,
+    /// When the controller last pressed a mouse button.
+    pub pressed: Option<Instant>,
+    /// When the latest picture came.
+    pub pictured: Option<Instant>,
+}
+
+/// The screen that is shared now. This program shares one at a time.
+static SHARED: Mutex<Weak<Screen>> = Mutex::new(Weak::new());
+
+/// What is known of the screen that is shared now, if one is.
+pub fn sight() -> Option<Sight> {
+    let screen = SHARED.lock().unwrap_or_else(|e| e.into_inner()).upgrade()?;
+    let sight = *screen.sight();
+    (!screen.over.load(Ordering::Relaxed) && sight.size.0 > 0).then_some(sight)
 }
 
 /// One key to press: by what it types, or by where it sits on the keyboard.
@@ -184,6 +223,11 @@ impl Wayland {
         }
         // The desktop shows that the screen is shared, with a way to stop it.
         let session = Arc::new(granted.session);
+        {
+            let mut sight = screen.sight();
+            (sight.place, sight.layout) = (granted.place, granted.layout);
+        }
+        *SHARED.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&screen);
         let (closing, told) = (session.clone(), screen.clone());
         std::thread::Builder::new().name("share".into()).spawn(move || {
             block_on(async {
@@ -279,6 +323,9 @@ impl Wayland {
     /// from where it is, which is counted in layout units.
     pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
         let (width, height) = self.size()?;
+        // Said before the pointer goes there: what is drawn on the screen
+        // lets the controller's click through where it aims.
+        self.screen.sight().aimed = Some(((x, y), Instant::now()));
         let (reach_x, reach_y) = match self.layout {
             Some((w, h)) if w > 0 && h > 0 && (w as u32) < width => (w, h),
             _ => (width as i32, height as i32),
@@ -325,6 +372,10 @@ impl Wayland {
             Button::Middle => BTN_MIDDLE,
             Button::Right => BTN_RIGHT,
         };
+        if down {
+            // Said first, so that nothing on the screen takes it for a press of the person there.
+            self.screen.sight().pressed = Some(Instant::now());
+        }
         self.send(self.portal.notify_pointer_button(&self.session, code, state(down), Default::default()))
     }
 
@@ -551,6 +602,7 @@ impl Wayland {
 impl Drop for Wayland {
     fn drop(&mut self) {
         self.screen.lock().dropped = true;
+        self.screen.over.store(true, Ordering::Relaxed);
         let _ = self.stop.send(());
         let _ = block_on(self.session.close());
     }
@@ -570,6 +622,7 @@ struct Granted {
     session: Session<RemoteDesktop>,
     fd: OwnedFd,
     node: u32,
+    place: Option<(i32, i32)>,
     layout: Option<(i32, i32)>,
 }
 
@@ -584,8 +637,20 @@ async fn ask(token_file: PathBuf) -> Result<Granted> {
         // Takes the desktop's question off the screen.
         let _ = session.close().await;
     }
-    let (fd, node, layout) = granted?;
-    Ok(Granted { portal, session, fd, node, layout })
+    let (fd, node, place, layout) = granted?;
+    Ok(Granted { portal, session, fd, node, place, layout })
+}
+
+/// How the pointer is asked for, of what the desktop offers. Apart from the
+/// picture is best: it says where the pointer is and leaves it out of
+/// screenshots. Drawn into the picture is next; its place is then only known
+/// from where it was last put.
+fn cursor_mode(offered: CursorMode) -> CursorMode {
+    [CursorMode::METADATA, CursorMode::EMBEDDED, CursorMode::HIDDEN]
+        .into_iter()
+        .find(|mode| offered.contains(*mode))
+        // Nothing is said to be offered: ask for the best, and let the desktop answer.
+        .unwrap_or(CursorMode::METADATA)
 }
 
 /// Has the desktop ask for the screen and the input devices, and waits for the answer.
@@ -594,7 +659,7 @@ async fn allow(
     cast: &Screencast,
     session: &Session<RemoteDesktop>,
     token_file: &Path,
-) -> Result<(OwnedFd, u32, Option<(i32, i32)>)> {
+) -> Result<(OwnedFd, u32, Option<(i32, i32)>, Option<(i32, i32)>)> {
     let token = std::fs::read_to_string(token_file).ok().map(|token| token.trim().to_owned()).filter(|t| !t.is_empty());
     portal
         .select_devices(
@@ -607,10 +672,20 @@ async fn allow(
         .await
         .and_then(|request| request.response())
         .context("the desktop refused control of the mouse and keyboard")?;
+    // A desktop whose sharing service has lost its footing offers nothing at
+    // all, and refuses every request in words that explain nothing.
+    let sources = cast.available_source_types().await.unwrap_or(SourceType::MONITOR);
+    if !sources.contains(SourceType::MONITOR) {
+        bail!(
+            "this desktop's screen sharing service offers no screen to share. Restarting it usually helps: \
+             log out and in again, or run `systemctl --user restart xdg-desktop-portal`"
+        );
+    }
+    let offered = cast.available_cursor_modes().await.unwrap_or(CursorMode::METADATA);
     cast.select_sources(
         session,
         SelectSourcesOptions::default()
-            .set_cursor_mode(CursorMode::METADATA)
+            .set_cursor_mode(cursor_mode(offered))
             .set_sources(SourceType::MONITOR)
             .set_multiple(false),
     )
@@ -618,10 +693,10 @@ async fn allow(
     .and_then(|request| request.response())
     .context("the desktop refused to share a screen")?;
 
-    let wait = async {
-        async_io::Timer::after(ANSWER).await;
-        Err(anyhow!("nobody answered the desktop's question about sharing the screen"))
-    };
+    // The question stays up until someone answers it, however long that
+    // takes. Giving up on it would close the session under a question still
+    // on the screen, and answering that one afterwards has crashed GNOME's
+    // sharing service (xdg-desktop-portal-gnome 50).
     let start = async {
         let request = portal.start(session, None, Default::default()).await;
         request.and_then(|request| request.response()).map_err(|error| match error {
@@ -631,7 +706,7 @@ async fn allow(
             error => anyhow!("the desktop did not start sharing: {error}"),
         })
     };
-    let answer = futures_lite::future::or(start, wait).await?;
+    let answer = start.await?;
     if !answer.devices().contains(DeviceType::KEYBOARD | DeviceType::POINTER) {
         bail!("the screen was shared without control of the mouse and keyboard. Try again and turn on remote interaction in the desktop's question");
     }
@@ -641,9 +716,9 @@ async fn allow(
         None => drop(std::fs::remove_file(token_file)),
     }
     let stream = answer.streams().first().ok_or_else(|| anyhow!("no screen was chosen to share"))?;
-    let (node, layout) = (stream.pipe_wire_node_id(), stream.size());
+    let (node, place, layout) = (stream.pipe_wire_node_id(), stream.position(), stream.size());
     let fd = cast.open_pipe_wire_remote(session, Default::default()).await.context("cannot reach the screen stream")?;
-    Ok((fd, node, layout))
+    Ok((fd, node, place, layout))
 }
 
 /// Reads the stream until it ends or `stopped` hears from the owner.
@@ -710,6 +785,7 @@ fn watch(fd: OwnedFd, node: u32, screen: &Arc<Screen>, stopped: pw::channel::Rec
             (shot.width, shot.height, shot.order) = (format.size().width, format.size().height, order);
             shot.pixels.clear();
             drop(shot);
+            on_format.sight().size = (format.size().width, format.size().height);
             if let Some(room) = Pod::from_bytes(&cursor_room) {
                 let _ = stream.update_params(&mut [room]);
             }
@@ -726,6 +802,7 @@ fn watch(fd: OwnedFd, node: u32, screen: &Arc<Screen>, stopped: pw::channel::Rec
                 let mut shot = on_frame.lock();
                 if pointer.is_some() {
                     shot.pointer = pointer;
+                    on_frame.sight().pointer = pointer;
                 }
                 let Some(data) = buffer.datas_mut().first_mut() else { continue };
                 let (size, offset, stride) =
@@ -739,6 +816,7 @@ fn watch(fd: OwnedFd, node: u32, screen: &Arc<Screen>, stopped: pw::channel::Rec
                     shot.stride = stride as usize;
                     shot.pixels.clear();
                     shot.pixels.extend_from_slice(picture);
+                    on_frame.sight().pictured = Some(Instant::now());
                 }
                 news = true;
             }
@@ -792,4 +870,17 @@ fn watch(fd: OwnedFd, node: u32, screen: &Arc<Screen>, stopped: pw::channel::Rec
     )?;
     mainloop.run();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pointer_is_asked_for_in_the_best_way_the_desktop_offers() {
+        assert_eq!(cursor_mode(CursorMode::all()), CursorMode::METADATA);
+        assert_eq!(cursor_mode(CursorMode::HIDDEN | CursorMode::EMBEDDED), CursorMode::EMBEDDED);
+        assert_eq!(cursor_mode(CursorMode::HIDDEN), CursorMode::HIDDEN);
+        assert_eq!(cursor_mode(CursorMode::empty()), CursorMode::METADATA);
+    }
 }

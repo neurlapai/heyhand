@@ -107,12 +107,23 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  # The apps are signed for no one in particular (ad hoc): a Mac asks before
-  # opening a downloaded one, and for its permissions again after each update.
+  # With the secrets below, the apps are signed with the Developer ID
+  # certificate and notarized by Apple, so a Mac opens a downloaded one without
+  # a warning and keeps its permissions across updates:
+  #   MACOS_CERTIFICATE           the Developer ID Application certificate with its key, a .p12 in base64
+  #   MACOS_CERTIFICATE_PASSWORD  the password of that .p12
+  #   APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD  the account that notarizes, with an app-specific password
+  # Without them the apps are signed for no one in particular (ad hoc).
   macos:
     name: macOS
     needs: version
     runs-on: macos-latest
+    env:
+      CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+      CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      NOTARY_APPLE_ID: ${{ secrets.APPLE_ID }}
+      NOTARY_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      NOTARY_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
@@ -120,17 +131,74 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
       - uses: Swatinem/rust-cache@v2
+      - name: Take the signing certificate
+        run: |
+          if [ -z "$CERTIFICATE" ]; then
+            echo "::warning::The macOS apps are signed ad hoc and not notarized: the secret MACOS_CERTIFICATE is not set."
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(openssl rand -hex 16)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          (umask 077 && printf '%s' "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12")
+          security import "$RUNNER_TEMP/certificate.p12" -P "$CERTIFICATE_PASSWORD" -t cert -f pkcs12 \
+            -T /usr/bin/codesign -k "$keychain"
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          identity="$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ { print $2; exit }')"
+          if [ -z "$identity" ]; then
+            echo "::error::MACOS_CERTIFICATE holds no Developer ID Application certificate with its key."
+            exit 1
+          fi
+          echo "HEYHAND_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          echo "HEYHAND_HARDENED=1" >> "$GITHUB_ENV"
       - name: Build
         run: |
           scripts/bundle-macos
           cargo build --release -p heyhand-cli -p heyhand-host
+          if [ -n "${HEYHAND_SIGN_IDENTITY:-}" ]; then
+            codesign --force --options runtime --timestamp --sign "$HEYHAND_SIGN_IDENTITY" \
+              target/release/heyhand-cli target/release/heyhand-host
+          fi
+      - name: See whether Apple can notarize
+        run: |
+          if [ -z "${HEYHAND_SIGN_IDENTITY:-}" ]; then exit 0; fi
+          if [ -z "$NOTARY_APPLE_ID" ] || [ -z "$NOTARY_TEAM_ID" ] || [ -z "$NOTARY_PASSWORD" ]; then
+            echo "::warning::The macOS apps are signed but not notarized: APPLE_ID, APPLE_TEAM_ID or APPLE_APP_PASSWORD is not set."
+            exit 0
+          fi
+          echo "NOTARIZE=1" >> "$GITHUB_ENV"
+      - name: Have Apple notarize the apps
+        if: env.NOTARIZE
+        run: |
+          for app in "target/macos/Heyhand.app" "target/macos/Heyhand Agent.app"; do
+            scripts/notarize-macos "$app"
+            spctl --assess --type execute --verbose "$app"
+          done
+      # The zipped apps are what installed copies update from; the disk images
+      # are what a person downloads to install.
       - name: Name the builds
         run: |
           mkdir dist
           ditto -c -k --keepParent "target/macos/Heyhand.app" dist/heyhand-app-macos-aarch64.zip
           ditto -c -k --keepParent "target/macos/Heyhand Agent.app" dist/heyhand-agent-macos-aarch64.zip
+          scripts/dmg-macos "target/macos/Heyhand.app" dist/heyhand-app-macos-aarch64.dmg
+          scripts/dmg-macos "target/macos/Heyhand Agent.app" dist/heyhand-agent-macos-aarch64.dmg
           cp target/release/heyhand-host dist/heyhand-host-macos-aarch64
           cp target/release/heyhand-cli dist/heyhand-cli-macos-aarch64
+      - name: Have Apple notarize the disk images
+        if: env.NOTARIZE
+        run: |
+          for image in dist/*.dmg; do
+            scripts/notarize-macos "$image"
+            spctl --assess --type open --context context:primary-signature --verbose "$image"
+          done
+      - name: Put the certificate away
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
       - uses: actions/upload-artifact@v7
         with:
           name: macos
@@ -176,8 +244,13 @@ jobs:
           key="$RUNNER_TEMP/release.key"
           (umask 077 && printf '%s\n' "$RELEASE_KEY" > "$key")
           trap 'rm -f "$key"' EXIT
+          # Installed copies update from everything but the disk images.
+          builds=()
+          for build in dist/heyhand-app-* dist/heyhand-agent-*; do
+            case "$build" in *.dmg) ;; *) builds+=("$build") ;; esac
+          done
           cargo run --release -p heyhand-release -- manifest --key "$key" --version "$VERSION" \
-            --out dist dist/heyhand-app-* dist/heyhand-agent-*
+            --out dist "${builds[@]}"
       - name: Publish the release
         if: steps.key.outputs.present
         env:
