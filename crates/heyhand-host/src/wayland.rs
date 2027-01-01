@@ -40,8 +40,6 @@ const LAYOUT_FRESH: Duration = Duration::from_secs(1);
 const SHIFT_R: u32 = 0xffe2;
 const DRAG_STEPS: i32 = 12;
 const DRAG_STEP_GAP: Duration = Duration::from_millis(8);
-/// How long the person at the computer has to answer the desktop's question.
-const ANSWER: Duration = Duration::from_secs(120);
 /// How long the first picture may take once sharing is allowed.
 const FIRST_FRAME: Duration = Duration::from_secs(10);
 /// The desktop sends a picture when the screen changes. A capture this soon
@@ -695,10 +693,10 @@ async fn allow(
     .and_then(|request| request.response())
     .context("the desktop refused to share a screen")?;
 
-    let wait = async {
-        async_io::Timer::after(ANSWER).await;
-        Err(anyhow!("nobody answered the desktop's question about sharing the screen"))
-    };
+    // The question stays up until someone answers it, however long that
+    // takes. Giving up on it would close the session under a question still
+    // on the screen, and answering that one afterwards has crashed GNOME's
+    // sharing service (xdg-desktop-portal-gnome 50).
     let start = async {
         let request = portal.start(session, None, Default::default()).await;
         request.and_then(|request| request.response()).map_err(|error| match error {
@@ -708,7 +706,7 @@ async fn allow(
             error => anyhow!("the desktop did not start sharing: {error}"),
         })
     };
-    let answer = futures_lite::future::or(start, wait).await?;
+    let answer = start.await?;
     if !answer.devices().contains(DeviceType::KEYBOARD | DeviceType::POINTER) {
         bail!("the screen was shared without control of the mouse and keyboard. Try again and turn on remote interaction in the desktop's question");
     }
