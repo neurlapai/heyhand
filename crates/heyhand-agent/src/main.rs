@@ -204,7 +204,9 @@ impl Activity {
         if let Some(ctx) = &self.ctx {
             // The screen itself now says that it is controlled: the window
             // gets out of the controller's way. Pressing the message brings it back.
-            if !was_controlled && who.is_some() && self.overlay.shows_message() {
+            // Not in a Wayland session, which lets no program bring its own window back.
+            let returns = !heyhand_host::asks_before_starting();
+            if !was_controlled && who.is_some() && self.overlay.shows_message() && returns {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
             ctx.request_repaint();

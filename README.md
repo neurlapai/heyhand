@@ -79,8 +79,7 @@ and the Linux app a Windows agent.
   are pressed by key position on a US keyboard, and typed text is sent as
   characters, so an application's own autocorrection still applies to it.
 
-Not built yet: the on-screen indicator in a Wayland session, where the
-agent's window stays in view instead. Each agent backend is one file in
+Each agent backend is one file in
 `crates/heyhand-host/src/` behind the wire protocol, so each is an addition,
 not a rewrite. The app is built with egui and needs OpenGL. On Linux the agent
 needs the PipeWire library (`libpipewire-0.3`), which desktops come with.
@@ -235,10 +234,13 @@ How each system does it:
 | Windows 10 version 2004 or later | The system leaves these windows out of every capture, the app's mirror included. | The system marks injected mouse events. A real press on the message is kept from the window beneath. |
 | macOS | The same. | Events a program posts name that program, and the agent marks its own. A real press is kept from the window beneath. |
 | Linux, X11 with a compositor | X11 cannot leave a window out of a capture. The indicator leaves the screen for the moment of each screenshot the AI takes, which shows as a brief blink; the app's mirror shows it. | Raw input events name their device, and the controller's come from the X server's test device. X11 cannot keep a click from the window beneath, so a press on the message reaches that window too. |
+| Linux, Wayland | As on X11: the indicator is drawn through the session's X server (XWayland), on the screen that is shared, and leaves it for the moment of each screenshot the AI takes. | Nothing there tells the two apart by device. The message takes presses itself once a hand brings the pointer near it, and lets them through where the controller has sent the pointer; a press at the moment the controller presses is taken for the controller's. |
 
 Where none of this can be had (Windows before version 2004, an X11 desktop
-without a compositor, a Wayland session) nothing is drawn on the screen and the agent's window
-stays in view to say that the computer is controlled. On Windows they cannot
+without a compositor, a Wayland session without XWayland) nothing is drawn on the screen and the agent's window
+stays in view to say that the computer is controlled. In a Wayland session the
+agent's window is not minimized when control begins, because no program can
+bring its own window back there. On Windows they cannot
 appear over the lock screen, the UAC prompt or a full-screen game.
 
 On Windows it is a single file with nothing to install. The file is not

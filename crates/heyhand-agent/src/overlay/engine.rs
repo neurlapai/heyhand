@@ -535,6 +535,8 @@ impl<B: Backend> Engine<B> {
             _ => {}
         }
 
+        // Taken after what a press asks for is done: that may wait for a capture, which waits for this.
+        let _drawing = state.drawing.lock().unwrap_or_else(|e| e.into_inner());
         if !B::LEFT_OUT_OF_CAPTURES && state.concealing.load(Ordering::Relaxed) > 0 {
             // Someone is taking a picture of the screen that must not have
             // this in it: off it goes until they are done.

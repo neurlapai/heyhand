@@ -844,6 +844,10 @@ pub fn asks_before_starting() -> bool {
     false
 }
 
+/// What is known of the screen a Wayland session shares with this program, while it shares one.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub use wayland::{sight as shared_screen, Sight};
+
 pub fn default_state_dir() -> Result<PathBuf> {
     heyhand_core::config_dir("heyhand-agent", &["farhand-agent", "rcu-host"])
         .ok_or_else(|| anyhow!("set --state-dir: none of XDG_CONFIG_HOME, APPDATA and HOME is set"))
