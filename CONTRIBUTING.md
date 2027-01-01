@@ -21,14 +21,45 @@ The CLA lets you keep your copyright and lets Neurlap AI LLC relicense your
 work, including in proprietary products. It applies per pull request.
 Using, building or forking Heyhand does not require signing the CLA.
 
-## Before merging
+## The Heyhand CLA check
 
-Maintainers verify acceptance manually. Check every contributor, including
-co-authors added during review. For work owned by Neurlap AI LLC, confirm
-ownership internally. For external work, match the acceptance comments to
-the contributors and the CLA version on the target branch. Keep a record
-of the comment text, account, date, permalink, CLA revision and final
-commit with the project's contribution records. A checkbox alone is
-insufficient. Resolve missing permissions or unclear third-party terms
-before merging. Release merges of already reviewed changes need no new
-acceptance.
+GitHub checks the PR opener and each commit author and co-author it can
+identify. Use an email linked to your GitHub account for all commits.
+After reading the agreement, copy its statement exactly into a new comment
+on the PR, without a quote marker or other text. Each person must use
+their own account. The PR description and review comments do not count.
+
+The check runs on PRs into `dev`, including new pushes, and rechecks when
+conversation comments are added, edited or deleted. Edited, hidden or
+deleted statements do not count when checked. Post a fresh comment to
+correct a mistake. Select **Details** beside **Heyhand CLA** for the
+missing accounts. Any new conversation comment triggers a recheck.
+
+For organization-owned work, have an authorized representative arrange
+verification with the maintainers before signing. The representative posts
+the organization statement once per covered account, using the approved
+legal name and replacing `[@username]` with the contributor's GitHub handle,
+including the @. Do not post private authorization documents.
+
+## Maintainers
+
+The [workflow](.github/workflows/cla.yml) uses the trusted default branch
+and posts **Heyhand CLA** on the PR head commit. Require that status on
+`dev` in GitHub branch protection or a ruleset when available. A failed
+status alone does not prevent merging. After changing the agreement,
+bump the version in the document and both statements and recheck open PRs.
+
+- The company exemption covers only `@ralmalki` (by account ID) when
+  opening a PR from this repository for Neurlap AI LLC’s own work.
+  Other contributors on that PR still require coverage.
+- Verify a company's authority and covered accounts before adding it to
+  the optional GitHub Actions repository variable `CLA_ORGANIZATIONS`.
+  Use numeric GitHub user IDs, for example
+  `{"Example LLC":{"signers":[123],"contributors":[456]}}`.
+  Without this variable, no organization statements are accepted.
+  Keep private paperwork out of GitHub Actions variables.
+- Retain the coverage record from the run summary with the project’s
+  contribution records before the run expires. Verify any additional
+  authors, ownership disputes and third-party terms separately. The workflow
+  verifies what a GitHub account posted. It cannot verify legal authority.
+- Run `node --test .github/cla/verify.test.mjs` to test the matching rules.

@@ -64,9 +64,11 @@ permitted by law, you provide the Contribution as is, without warranties.
 
 To sign electronically, post the applicable statement below as a **new
 comment on the pull request** from your own GitHub account. Replace the
-bracketed fields. By posting it you intend to sign this version of the
-agreement for that pull request. Each contributor must be covered. A person
-signing for an organization must have authority to bind it.
+bracketed fields, keeping the @ before the contributor's login. Post one
+organization statement per covered account. By posting the statement you
+intend to sign this version of the agreement for that pull request. Each
+contributor must be covered. A person signing for an organization must
+have authority to bind it.
 
 **Individual**
 
@@ -74,7 +76,7 @@ signing for an organization must have authority to bind it.
 
 **Organization**
 
-> I am authorized to bind [full legal name of organization]. On its behalf, I agree to the Heyhand Contributor License Agreement v1.0 for its contributions to this pull request by [GitHub usernames].
+> I am authorized to bind [full legal name of organization]. On its behalf, I agree to the Heyhand Contributor License Agreement v1.0 for its contributions to this pull request by [@username].
 
 Comments on public pull requests are public. Do not post personal contact
 details, signatures as images or employer documents. See the

@@ -29,6 +29,9 @@ jobs:
           - { name: Windows, os: windows-latest }
     steps:
       - uses: actions/checkout@v7
+      - name: Test CLA verification
+        if: runner.os == 'Linux'
+        run: node --test .github/cla/verify.test.mjs
       - name: Install what the Linux build needs
         if: runner.os == 'Linux'
         run: |
