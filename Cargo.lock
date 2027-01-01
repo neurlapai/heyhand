@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "brand-assets"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "image",
@@ -1951,7 +1951,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "heyhand-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ab_glyph",
  "eframe",
@@ -1969,7 +1969,7 @@ dependencies = [
 
 [[package]]
 name = "heyhand-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1990,7 +1990,7 @@ dependencies = [
 
 [[package]]
 name = "heyhand-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anthropic",
  "anyhow",
@@ -2005,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "heyhand-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",
@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "heyhand-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -2043,7 +2043,7 @@ dependencies = [
 
 [[package]]
 name = "heyhand-release"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2055,7 +2055,7 @@ dependencies = [
 
 [[package]]
 name = "heyhand-ui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eframe",
  "heyhand-update",
@@ -2064,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "heyhand-update"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
