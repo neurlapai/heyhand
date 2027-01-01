@@ -337,12 +337,28 @@ needs neither.
 pairs from the command line and prints the pairing
 link, which the other `heyhand-cli` commands take in `--remote` or `HEYHAND_REMOTE`.
 
-`heyhand-cli mcp` is the same MCP server over stdio, with no mirror. There is
-no window to ask in, so `request_access` is granted at once there:
+AI programs that start their tools as a command, and plugins made for them,
+use `heyhand mcp` instead of the URL. It is the same MCP server over stdio, by
+way of the Heyhand app running on this computer: it finds the app by itself,
+so there is nothing to copy, and everything above holds, the question to the
+user included. While the app is closed, the tools say that it has to be opened.
+When the AI program closes, the computer it was let onto is given back at
+once; if the program is killed instead, that happens by itself as described
+above.
 
 ```sh
-claude mcp add heyhand -e HEYHAND_REMOTE='heyhand://...' -- /path/to/heyhand-cli mcp
+claude mcp add heyhand -- /path/to/heyhand mcp
+# on macOS: "/Applications/Heyhand.app/Contents/MacOS/heyhand" mcp
 ```
+
+`heyhand-cli mcp` is the same bridge, for where only the command-line tools
+are installed. Neither takes a pairing link or reaches a remote computer by
+itself.
+
+The other `heyhand-cli` commands are tools for developers and automation.
+They go straight to the remote computer with the pairing link they are given,
+which is all they need: nobody is asked, and the app's rules do not apply.
+Give a pairing link only to what may use that computer unasked.
 
 `heyhand-cli run` is a built-in Claude agent that carries out one task by itself:
 

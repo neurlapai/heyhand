@@ -46,8 +46,19 @@ struct Args {
     mcp_port: u16,
 
     /// Where the MCP secret and the remote computers are kept.
-    #[arg(long, env = "HEYHAND_APP_CONFIG")]
+    #[arg(long, env = "HEYHAND_APP_CONFIG", global = true)]
     config_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Serve the tools to an MCP client over stdio, by way of the Heyhand app
+    /// already running on this computer. For AI programs that start their
+    /// tools as a command: no window opens, and there is no address to copy.
+    Mcp,
 }
 
 fn main() {
@@ -85,6 +96,15 @@ fn run() -> Result<()> {
         Some(dir) => dir,
         None => default_config_dir()?,
     };
+    if let Some(Command::Mcp) = args.command {
+        // An AI program that goes away mid-message is an ordinary ending,
+        // and nothing for a window to report.
+        if let Err(error) = heyhand_cli::bridge::serve(&config_dir) {
+            eprintln!("heyhand mcp: {error:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     std::fs::create_dir_all(&config_dir).with_context(|| format!("cannot create {}", config_dir.display()))?;
 
     // Right after an update the copy before may still be letting go of the MCP port.
@@ -101,6 +121,8 @@ fn run() -> Result<()> {
     // The MCP URL stays the same across restarts, so the AI is set up once.
     let token = mcp_token(&config_dir.join("mcp-token"))?;
     let mcp_url = http::start(args.mcp_port, &token, devices.clone())?;
+    // Where an AI program started with `heyhand mcp` finds this app, for as long as it runs.
+    let _published = heyhand_cli::bridge::publish(&config_dir, &mcp_url)?;
 
     let viewport = heyhand_ui::viewport(Product::App, "Heyhand")
         .with_app_id("heyhand")

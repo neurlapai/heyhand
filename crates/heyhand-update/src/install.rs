@@ -216,8 +216,16 @@ fn say_who(exe: &Path) -> Result<String> {
 
 /// Puts the new copy where the running one is and starts it.
 fn swap(place: &Place, fresh: &Path, state_dir: &Path) -> Result<()> {
-    let old = place.old();
+    let mut old = place.old();
     remove(&old);
+    // A copy from the update before can still be running, as the bridge of an
+    // AI program left open (`heyhand mcp`), and Windows keeps its file: this
+    // one then waits under another name.
+    if old.exists() {
+        let name = old.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        old.set_file_name(format!("{name}-{}", std::process::id()));
+        remove(&old);
+    }
     let cannot = || format!("Heyhand cannot write to {}. Install the new version by hand", place.dir.display());
     std::fs::rename(&place.target, &old).with_context(cannot)?;
     let back = || {

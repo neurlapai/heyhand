@@ -2,5 +2,6 @@
 //! connection, the MCP server that offers it to an agent, and a Claude agent.
 
 pub mod agent;
+pub mod bridge;
 pub mod computer;
 pub mod mcp;
