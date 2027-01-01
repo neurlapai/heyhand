@@ -1,0 +1,37 @@
+name: Contributor agreement
+
+on:
+  pull_request_target:
+    branches: [dev]
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+  issue_comment:
+    types: [created, edited, deleted]
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+jobs:
+  verify:
+    if: github.event_name == 'pull_request_target' || (github.event.issue.pull_request && github.event.issue.state == 'open')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: false
+    steps:
+      # Only the trusted workflow revision may supply code or agreement text.
+      # Never check out, build or execute the contributor's branch here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/cla
+      - name: Verify acceptance on the current PR head
+        run: node .github/cla/check.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLA_ORGANIZATIONS: ${{ vars.CLA_ORGANIZATIONS }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          POLICY_SHA: ${{ github.workflow_sha }}

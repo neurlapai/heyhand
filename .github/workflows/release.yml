@@ -256,6 +256,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          scripts/release-licenses > dist/heyhand-licenses.txt
           gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Heyhand $VERSION" --generate-notes
           echo "Published v$VERSION" >> "$GITHUB_STEP_SUMMARY"

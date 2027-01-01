@@ -39,7 +39,13 @@ signed ad hoc.
 2. Merge the tested changes into **`prod`**. A push to this branch triggers
    the [Release workflow](../.github/workflows/release.yml).
 3. Verify that the GitHub release tagged `v<version>` contains the platform
-   builds, `heyhand-update.json` and `heyhand-update.json.sig`.
+   builds, `heyhand-licenses.txt`, `heyhand-update.json` and `heyhand-update.json.sig`.
+
+The [license script](../scripts/release-licenses) combines the project license,
+NOTICE and bundled font and icon licenses. The macOS bundles include this file
+in `Contents/Resources` before signing. Distribute the file with standalone
+binaries too. Review any additional notice requirements for dependencies in
+the builds before publishing.
 
 The workflow builds Linux x86-64, Windows x86-64 and macOS Apple silicon.
 It signs the update manifest for the two desktop apps. Each macOS app is
@@ -57,12 +63,13 @@ For example, for a workspace version of `0.2.0` and a `dist/` folder
 containing the other desktop builds, run the following from the repository root.
 
 ```sh
+scripts/release-licenses > dist/heyhand-licenses.txt
 ditto -c -k --keepParent "target/macos/Heyhand Agent.app" dist/heyhand-agent-macos-aarch64.zip
 cargo run -p heyhand-release -- manifest --key ~/heyhand-release.key --version 0.2.0 \
   --notes 'What is new' --out dist dist/heyhand-app-* dist/heyhand-agent-*
 ```
 
-Upload the builds, manifest and signature to the matching GitHub release.
+Upload the builds, license file, manifest and signature to the matching GitHub release.
 To test the update before publishing, serve those files from a test URL
 and run the apps with `HEYHAND_UPDATE_URL` set to that base URL. Signature
 verification still applies. See [update behavior](desktop.md#updates).
