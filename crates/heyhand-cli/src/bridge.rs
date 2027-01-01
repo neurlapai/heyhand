@@ -142,7 +142,18 @@ impl Bridge {
             }
             told.session.as_ref().map(|(_, id)| id.clone())
         };
-        let (reply, given) = self.post(&endpoint, line, session.as_deref())?;
+        let (reply, given) = match self.post(&endpoint, line, session.as_deref()) {
+            // The app no longer knows the session: say hello again, once.
+            Err(error) if session.is_some() && !hello && error.is::<Unknown>() => {
+                let mut told = self.told();
+                let Some(again) = told.hello.clone() else { bail!(NOT_OPEN) };
+                let (_, fresh) = self.post(&endpoint, &again, None)?;
+                told.session = fresh.clone().map(|id| (endpoint.instance.clone(), id));
+                drop(told);
+                self.post(&endpoint, line, fresh.as_deref())?
+            }
+            other => other?,
+        };
         if let Some(id) = given {
             self.told().session = Some((endpoint.instance.clone(), id));
         }
@@ -164,7 +175,9 @@ impl Bridge {
                 Some(serde_json::from_str(&text).context("the Heyhand app gave an answer that is not JSON")?)
             }
             202 => None,
-            // The secret is not this app's: the file is from another one.
+            // With a session, one the app no longer knows. Without, the secret
+            // is not this app's: the file is from another one.
+            404 if session.is_some() => return Err(Unknown.into()),
             404 => bail!(NOT_OPEN),
             other => bail!("the Heyhand app answered with status {other}"),
         };
@@ -181,6 +194,18 @@ impl Bridge {
         }
     }
 }
+
+/// The app does not know the session it was given.
+#[derive(Debug)]
+struct Unknown;
+
+impl std::fmt::Display for Unknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(NOT_OPEN)
+    }
+}
+
+impl std::error::Error for Unknown {}
 
 fn is_hello(line: &str) -> bool {
     serde_json::from_str::<Value>(line)
