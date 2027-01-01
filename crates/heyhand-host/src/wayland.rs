@@ -588,6 +588,18 @@ async fn ask(token_file: PathBuf) -> Result<Granted> {
     Ok(Granted { portal, session, fd, node, layout })
 }
 
+/// How the pointer is asked for, of what the desktop offers. Apart from the
+/// picture is best: it says where the pointer is and leaves it out of
+/// screenshots. Drawn into the picture is next; its place is then only known
+/// from where it was last put.
+fn cursor_mode(offered: CursorMode) -> CursorMode {
+    [CursorMode::METADATA, CursorMode::EMBEDDED, CursorMode::HIDDEN]
+        .into_iter()
+        .find(|mode| offered.contains(*mode))
+        // Nothing is said to be offered: ask for the best, and let the desktop answer.
+        .unwrap_or(CursorMode::METADATA)
+}
+
 /// Has the desktop ask for the screen and the input devices, and waits for the answer.
 async fn allow(
     portal: &RemoteDesktop,
@@ -607,10 +619,20 @@ async fn allow(
         .await
         .and_then(|request| request.response())
         .context("the desktop refused control of the mouse and keyboard")?;
+    // A desktop whose sharing service has lost its footing offers nothing at
+    // all, and refuses every request in words that explain nothing.
+    let sources = cast.available_source_types().await.unwrap_or(SourceType::MONITOR);
+    if !sources.contains(SourceType::MONITOR) {
+        bail!(
+            "this desktop's screen sharing service offers no screen to share. Restarting it usually helps: \
+             log out and in again, or run `systemctl --user restart xdg-desktop-portal`"
+        );
+    }
+    let offered = cast.available_cursor_modes().await.unwrap_or(CursorMode::METADATA);
     cast.select_sources(
         session,
         SelectSourcesOptions::default()
-            .set_cursor_mode(CursorMode::METADATA)
+            .set_cursor_mode(cursor_mode(offered))
             .set_sources(SourceType::MONITOR)
             .set_multiple(false),
     )
@@ -792,4 +814,17 @@ fn watch(fd: OwnedFd, node: u32, screen: &Arc<Screen>, stopped: pw::channel::Rec
     )?;
     mainloop.run();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pointer_is_asked_for_in_the_best_way_the_desktop_offers() {
+        assert_eq!(cursor_mode(CursorMode::all()), CursorMode::METADATA);
+        assert_eq!(cursor_mode(CursorMode::HIDDEN | CursorMode::EMBEDDED), CursorMode::EMBEDDED);
+        assert_eq!(cursor_mode(CursorMode::HIDDEN), CursorMode::HIDDEN);
+        assert_eq!(cursor_mode(CursorMode::empty()), CursorMode::METADATA);
+    }
 }
