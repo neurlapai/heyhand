@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The file in the app's folder that says where its MCP server is.
 pub const ENDPOINT: &str = "mcp-endpoint.json";
@@ -24,6 +25,8 @@ const SESSION: &str = "Mcp-Session-Id";
 const PATIENCE: Duration = Duration::from_secs(10 * 60);
 /// The most one answer may hold: a screenshot is a few megabytes.
 const ANSWER_MAX: u64 = 64 << 20;
+/// How long what is still being answered is waited for once the program has closed its end.
+const LAST_WORDS: Duration = Duration::from_secs(2);
 const NOT_OPEN: &str = "Heyhand is not open on this computer. Ask the user to open the Heyhand app, then try again.";
 
 /// Where a running app answers MCP.
@@ -224,6 +227,7 @@ pub fn serve(dir: &Path) -> Result<()> {
         stdout.flush()
     };
     let mut result = Ok(());
+    let answering = Arc::new(AtomicUsize::new(0));
     for line in std::io::stdin().lock().lines() {
         let line = match line {
             Ok(line) => line,
@@ -245,15 +249,23 @@ pub fn serve(dir: &Path) -> Result<()> {
             }
             continue;
         }
-        let bridge = bridge.clone();
+        let (bridge, answering) = (bridge.clone(), answering.clone());
+        answering.fetch_add(1, Ordering::SeqCst);
         std::thread::spawn(move || {
             if let Some(reply) = bridge.answer(&line) {
                 // The program may be gone by now: then there is nobody to tell.
                 let _ = say(reply);
             }
+            answering.fetch_sub(1, Ordering::SeqCst);
         });
     }
-    // The program closed its end. What still waits for an answer is not waited for.
+    // The program closed its end. What it asked just before still gets its
+    // answer; what waits longer, such as a request the user has not answered,
+    // is ended with the session.
+    let closed = Instant::now();
+    while answering.load(Ordering::SeqCst) > 0 && closed.elapsed() < LAST_WORDS {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     bridge.close();
     result
 }
