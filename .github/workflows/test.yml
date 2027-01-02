@@ -17,7 +17,24 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  contributor:
+    name: Contributor eligibility
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check the opener before starting platform builds
+        shell: bash
+        env:
+          APPROVED: ${{ vars.HEYHAND_APPROVED_CONTRIBUTORS }}
+          OPENER_ID: ${{ github.event.pull_request.user.id }}
+        run: |
+          jq -se --arg id "$OPENER_ID" 'length == 1 and
+            (.[0] | type == "object" and has("22178197") and has($id))' <<< "$APPROVED" >/dev/null ||
+            { echo "::error::Open an issue to request contributor approval before submitting a PR."; exit 1; }
+
   test:
+    needs: contributor
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -29,6 +46,9 @@ jobs:
           - { name: Windows, os: windows-latest }
     steps:
       - uses: actions/checkout@v7
+      - name: Test the contributor gate
+        if: runner.os == 'Linux'
+        run: bash scripts/test_contributors.sh
       - name: Validate the changelog and test release notes
         if: runner.os == 'Linux'
         run: |
@@ -55,11 +75,17 @@ jobs:
   # A pull request into prod becomes a release, and installed copies only take
   # a version higher than their own.
   version:
+    needs: contributor
     name: Version
     if: github.base_ref == 'prod'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Require a release from this repository's dev branch
+        if: github.event.pull_request.head.repo.id != github.event.repository.id || github.head_ref != 'dev'
+        run: |
+          echo "::error::Open changes against dev. Only dev can be released to prod."
+          exit 1
       - name: See that the version is new
         env:
           GH_TOKEN: ${{ github.token }}

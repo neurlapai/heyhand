@@ -92,10 +92,10 @@ Binaries are in `target/release/`. For macOS app bundles, run `scripts/bundle-ma
 
 ## Contributing
 
-[Report a bug](https://github.com/neurlapai/heyhand/issues) or
-[send a pull request](CONTRIBUTING.md) against `dev`. External contributors
-keep their copyright and sign the [Contributor License Agreement](CLA.md)
-for each pull request.
+Anyone can [report a bug or suggest a feature](https://github.com/neurlapai/heyhand/issues).
+If you'd like to contribute code, [request approval](CONTRIBUTING.md#send-a-change)
+in an issue first. External contributors keep their copyright and sign the
+[Contributor License Agreement](CLA.md) for each pull request.
 
 ## License
 

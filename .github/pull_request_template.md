@@ -9,6 +9,9 @@ List the checks you ran and the platforms you tested.
 
 ## Contributions
 
+Link the issue where a maintainer approved your account if this is your
+first contribution. PRs from unapproved accounts close automatically.
+
 List co-authors and any third-party material with its source and license.
 
 The **Heyhand CLA** check verifies the PR author and commit authors,
