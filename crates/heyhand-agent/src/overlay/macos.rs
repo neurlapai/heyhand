@@ -106,6 +106,7 @@ extern "C" {
 
 extern "C" {
     static _dispatch_main_q: c_void;
+    fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
     fn dispatch_sync_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
     fn pthread_main_np() -> i32;
 }
@@ -161,10 +162,14 @@ extern "C" fn tick(frame: *mut c_void) {
     });
 }
 
-/// Puts the agent's own windows in front again. Does nothing off the main thread.
+/// AppKit must restore the windows on the main queue, even on a second launch.
 pub(crate) fn bring_back() {
+    extern "C" fn restore(_: *mut c_void) {
+        bring_back();
+    }
     unsafe {
         if pthread_main_np() == 0 {
+            dispatch_async_f(addr_of!(_dispatch_main_q), std::ptr::null_mut(), restore);
             return;
         }
         let app: Id = msg_send![class!(NSApplication), sharedApplication];
@@ -408,7 +413,26 @@ extern "C" fn tapped(_proxy: *mut c_void, kind: u32, event: *mut c_void, _info: 
     let what = match kind {
         LEFT_DOWN => Mouse::Down,
         LEFT_UP => Mouse::Up,
-        MOVED | LEFT_DRAGGED => Mouse::Moved,
+        MOVED | LEFT_DRAGGED | 3 | 7 | 22 | 25 | 27 => Mouse::Moved,
+        // Only compare the stop shortcut. Discard all other key identities.
+        10 => {
+            let state = WATCHED.load(Ordering::Acquire);
+            if !state.is_null() && !event.is_null() {
+                unsafe {
+                    if CGEventGetIntegerValueField(event, SOURCE_PROCESS) == 0
+                        && CGEventGetIntegerValueField(event, SOURCE_USER_DATA) != heyhand_host::POSTED_MARK
+                    {
+                        let code = match (*state).key() {
+                            6 => 97,
+                            7 => 98,
+                            _ => 100,
+                        };
+                        (*state).local_input(CGEventGetIntegerValueField(event, 9) == code);
+                    }
+                }
+            }
+            return event;
+        }
         TAP_DISABLED_BY_TIMEOUT | TAP_DISABLED_BY_USER => {
             // The system turns a tap off when it was slow to answer.
             let tap = TAP.load(Ordering::Relaxed);
@@ -426,6 +450,9 @@ extern "C" fn tapped(_proxy: *mut c_void, kind: u32, event: *mut c_void, _info: 
     unsafe {
         let real = CGEventGetIntegerValueField(event, SOURCE_PROCESS) == 0
             && CGEventGetIntegerValueField(event, SOURCE_USER_DATA) != heyhand_host::POSTED_MARK;
+        if real && what != Mouse::Up {
+            (*state).local_input(false);
+        }
         if (*state).pointing.mouse(what, in_pixels(CGEventGetLocation(event)), real) {
             // Kept from what is beneath.
             return null_mut();
@@ -439,7 +466,16 @@ extern "C" fn tapped(_proxy: *mut c_void, kind: u32, event: *mut c_void, _info: 
 /// system holds every mouse event until this thread has seen it.
 fn tap_the_mouse() {
     unsafe {
-        let events = 1u64 << LEFT_DOWN | 1 << LEFT_UP | 1 << MOVED | 1 << LEFT_DRAGGED;
+        let events = 1u64 << LEFT_DOWN
+            | 1 << LEFT_UP
+            | 1 << MOVED
+            | 1 << LEFT_DRAGGED
+            | 1 << 3
+            | 1 << 7
+            | 1 << 10
+            | 1 << 22
+            | 1 << 25
+            | 1 << 27;
         // For this login session, ahead of other taps, and able to keep events back.
         let tap = CGEventTapCreate(1, 0, 0, events, tapped, null_mut());
         if tap.is_null() {
@@ -450,6 +486,10 @@ fn tap_the_mouse() {
         let source = CFMachPortCreateRunLoopSource(null(), tap, 0);
         CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
         TAP.store(tap, Ordering::Relaxed);
+        let state = WATCHED.load(Ordering::Acquire);
+        if !state.is_null() {
+            (*state).observing.store(true, Ordering::Release);
+        }
         CGEventTapEnable(tap, WANTED.load(Ordering::Relaxed));
         CFRunLoopRun();
     }

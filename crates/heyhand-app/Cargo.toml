@@ -16,6 +16,8 @@ heyhand-ui = { path = "../heyhand-ui" }
 heyhand-update = { path = "../heyhand-update" }
 anyhow.workspace = true
 serde_json.workspace = true
+zeroize = "1"
+base64 = "0.22"
 clap.workspace = true
 hex.workspace = true
 getrandom = "0.2"
@@ -25,7 +27,15 @@ tiny_http = "0.12.2"
 # Not used directly: turns on the title bar and borders eframe leaves off on Wayland.
 winit = { version = "0.30", default-features = false, features = ["wayland-dlopen", "wayland-csd-adwaita"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+mac-usernotifications = "0.3.1"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+notify-rust = "4.19"
+
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["UI_Notifications"] }
+tauri-winrt-notification = "0.8"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]

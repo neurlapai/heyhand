@@ -3,6 +3,8 @@
 //! token from the pairing URL. The `heyhand-host` and `heyhand-agent` programs run it.
 
 mod arrow;
+mod control;
+mod info;
 mod keys;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod layout;
@@ -32,11 +34,16 @@ use macos::MacOs as Desktop;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows::Windows as Desktop;
+
+#[cfg(windows)]
+pub fn windows_protected() -> bool {
+    windows::reachable().is_err()
+}
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause before each attempt to pair with a code. Attempts are taken one at a
@@ -154,7 +161,7 @@ struct Shared {
     /// Counts replacements of the token, so open connections notice.
     generation: AtomicU64,
     state_dir: PathBuf,
-    paused: AtomicBool,
+    control: control::Control,
     /// Mouse buttons held down, with the connection that pressed each.
     held: Mutex<Vec<(u64, Button)>>,
     notify: Box<dyn Fn(Event) + Send + Sync>,
@@ -293,7 +300,7 @@ impl Server {
             token: Mutex::new(identity.token),
             generation: AtomicU64::new(0),
             state_dir: state_dir.clone(),
-            paused: AtomicBool::new(false),
+            control: control::Control::new(&state_dir),
             held: Mutex::new(Vec::new()),
             notify: Box::new(notify),
             fingerprint: pairing.fingerprint,
@@ -345,14 +352,6 @@ impl Server {
             *lock(&self.shared.desktop) = desktop;
         }
         Ok(())
-    }
-
-    /// While paused, every request is refused and nothing stays pressed.
-    pub fn set_paused(&self, paused: bool) {
-        self.shared.paused.store(paused, Ordering::Relaxed);
-        if paused {
-            self.shared.release(None);
-        }
     }
 
     /// What a controller needs to connect without a code. Anyone who has it
@@ -412,7 +411,7 @@ impl Server {
     }
 
     pub fn paused(&self) -> bool {
-        self.shared.paused.load(Ordering::Relaxed)
+        self.pause_reason().is_some()
     }
 }
 
@@ -421,8 +420,10 @@ fn serve(tcp: TcpStream, tls: Arc<ServerConfig>, shared: &Shared, id: u64, peer:
     tcp.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let mut stream = StreamOwned::new(ServerConnection::new(tls)?, tcp);
 
-    let controller = match read_json(&mut stream, MAX_REQUEST_FRAME)? {
-        Request::Hello { version, token: given, controller }
+    let generation = shared.generation.load(Ordering::SeqCst);
+    let stops = shared.control.stops.load(Ordering::SeqCst);
+    let (controller, level) = match read_json(&mut stream, MAX_REQUEST_FRAME)? {
+        Request::Hello { version, token: given, controller, level }
             if heyhand_core::constant_time_eq(given.as_bytes(), shared.token().as_bytes()) =>
         {
             if version != PROTOCOL_VERSION {
@@ -437,9 +438,11 @@ fn serve(tcp: TcpStream, tls: Arc<ServerConfig>, shared: &Shared, id: u64, peer:
                 height,
                 backend: shared.backend.into(),
                 name: computer_name(),
+                controls: true,
+                level: *shared.control.limit.lock().unwrap(),
             };
             write_json(&mut stream, &hello)?;
-            controller.as_deref().and_then(controller_name)
+            (controller.as_deref().and_then(controller_name), level)
         }
         Request::Pair { version, message, with } => return pair(&mut stream, shared, version, &message, with, peer),
         _ => {
@@ -453,7 +456,8 @@ fn serve(tcp: TcpStream, tls: Arc<ServerConfig>, shared: &Shared, id: u64, peer:
     // A controller may be idle for a long time between requests.
     stream.sock.set_read_timeout(None)?;
 
-    let result = serve_requests(&mut stream, shared, id, peer);
+    let result = serve_requests(&mut stream, shared, id, peer, level, generation, stops);
+    shared.control.leave(id);
     // Nothing this controller pressed stays down after it leaves, however it
     // left. Other controllers' buttons are theirs to release.
     shared.release(Some(id));
@@ -475,7 +479,7 @@ fn pair(
         write_json(stream, &Response::Error { message })?;
         bail!("protocol version {version} is not supported");
     }
-    if shared.paused.load(Ordering::Relaxed) {
+    if shared.control.reason().is_some() || shared.control.private() {
         let message = heyhand_core::CONTROL_PAUSED.into();
         write_json(stream, &Response::Error { message })?;
         bail!("refused to pair while paused");
@@ -525,6 +529,9 @@ fn pair(
         write_json(stream, &Response::Error { message: "wrong code".into() })?;
         bail!("refused: wrong pairing code");
     };
+    if shared.control.reason().is_some() || shared.control.private() {
+        bail!("Pairing paused")
+    }
     match with {
         // A code is good for one pairing.
         Secret::Code => shared.replace_code(false)?,
@@ -545,38 +552,62 @@ fn serve_requests(
     shared: &Shared,
     id: u64,
     peer: &str,
+    level: heyhand_core::Level,
+    generation: u64,
+    stops: u64,
 ) -> Result<()> {
-    let generation = shared.generation.load(Ordering::Relaxed);
     loop {
         let request: Request = match read_json(stream, MAX_REQUEST_FRAME) {
             Ok(request) => request,
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        if shared.generation.load(Ordering::Relaxed) != generation {
-            let message = "this computer was told to forget its controllers: pair again".into();
+        let guard = control::Guard { shared, epoch: shared.control.epoch.load(Ordering::SeqCst) };
+        // Serialize private handoff and authorization with device I/O. No
+        // socket writes while holding the gate.
+        let gate = shared.control.gate.lock().unwrap_or_else(|e| e.into_inner());
+        let emergency = shared.control.stops.load(Ordering::SeqCst) != stops;
+        let error = if emergency {
+            Some(heyhand_core::EMERGENCY.to_owned())
+        } else if shared.generation.load(Ordering::SeqCst) != generation {
+            Some("Pairing revoked. Pair again.".into())
+        } else {
+            guard.check().and_then(|_| shared.control.authorize(id, level, &request)).err().map(|e| e.to_string())
+        };
+        if let Some(message) = error {
+            drop(gate);
             write_json(stream, &Response::Error { message })?;
-            bail!("forgotten");
-        }
-        if shared.paused.load(Ordering::Relaxed) {
-            let message = heyhand_core::CONTROL_PAUSED.into();
-            write_json(stream, &Response::Error { message })?;
+            if emergency || shared.generation.load(Ordering::SeqCst) != generation {
+                return Ok(());
+            }
             continue;
         }
-        (shared.notify)(Event::Action {
-            peer: peer.to_owned(),
-            what: describe(&request),
-            summary: summarize(&request),
-            watching: matches!(request, Request::Screenshot { .. } | Request::CursorPosition),
-            studying: matches!(request, Request::Screenshot { plain: true, .. }),
-            pressing: matches!(request, Request::Click { .. } | Request::MouseDown { .. } | Request::Drag { .. }),
-        });
+        if let Request::PrivateLogin { begin } = request {
+            if begin {
+                shared.release(None);
+            }
+            drop(gate);
+            write_json(stream, &Response::Ok)?;
+            continue;
+        }
+        let private = shared.control.private();
+        if !private {
+            (shared.notify)(Event::Action {
+                peer: peer.to_owned(),
+                what: describe(&request),
+                summary: summarize(&request),
+                watching: matches!(request, Request::Screenshot { .. } | Request::CursorPosition),
+                studying: matches!(request, Request::Screenshot { plain: true, .. }),
+                pressing: matches!(request, Request::Click { .. } | Request::MouseDown { .. } | Request::Drag { .. }),
+            });
+        }
         let pressed = match &request {
             Request::MouseDown { button } => Some((*button, true)),
             Request::MouseUp { button } => Some((*button, false)),
             _ => None,
         };
-        match run(shared, request) {
+        let result = run(shared, request, &guard);
+        match result {
             Ok((response, image)) => {
                 if let Some((button, down)) = pressed {
                     let mut held = shared.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -585,12 +616,30 @@ fn serve_requests(
                         held.push((id, button));
                     }
                 }
+                if guard.check().is_err() {
+                    shared.release(Some(id));
+                    drop(gate);
+                    write_json(
+                        stream,
+                        &Response::Error { message: "Control interrupted. Check before repeating any action.".into() },
+                    )?;
+                    continue;
+                }
+                drop(gate);
                 write_json(stream, &response)?;
                 if let Some(bytes) = image {
                     write_frame(stream, &bytes)?;
                 }
             }
-            Err(error) => write_json(stream, &Response::Error { message: format!("{error:#}") })?,
+            Err(error) => {
+                drop(gate);
+                let message = if private {
+                    "Private interaction failed. Check the remote screen.".into()
+                } else {
+                    format!("{error:#}")
+                };
+                write_json(stream, &Response::Error { message })?;
+            }
         }
     }
 }
@@ -599,28 +648,30 @@ fn lock(desktop: &Mutex<Desktop>) -> std::sync::MutexGuard<'_, Desktop> {
     desktop.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Carries out a request. Text is typed a few characters at a time, letting
-/// other connections in between, so that someone watching sees it appear.
-fn run(shared: &Shared, request: Request) -> Result<(Response, Option<Vec<u8>>)> {
+/// Check for interruption between small chunks of text.
+fn run(shared: &Shared, request: Request, guard: &control::Guard<'_>) -> Result<(Response, Option<Vec<u8>>)> {
+    guard.check()?;
+    #[cfg(windows)]
+    windows::reachable()?;
     let desktop = &shared.desktop;
     match request {
         Request::Type { text } if text.chars().count() <= MAX_TEXT_CHARS => {
+            let text = zeroize::Zeroizing::new(text);
             // Text is refused whole, before its first piece is on the screen.
             #[cfg(all(unix, not(target_os = "macos")))]
             lock(desktop).check_text(&text)?;
-            let chars: Vec<char> = text.chars().collect();
+            let chars = zeroize::Zeroizing::new(text.chars().collect::<Vec<char>>());
             for piece in chars.chunks(TYPE_PIECE) {
-                if shared.paused.load(Ordering::Relaxed) {
-                    bail!("control was paused at the remote computer before all the text was typed");
-                }
-                lock(desktop).type_text(&piece.iter().collect::<String>())?;
+                guard.check()?;
+                let chunk = zeroize::Zeroizing::new(piece.iter().collect::<String>());
+                lock(desktop).type_text(&chunk)?;
                 std::thread::sleep(Duration::from_millis(1));
             }
             Ok((Response::Ok, None))
         }
         request => {
             let around = shared.around_capture.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            execute(&mut lock(desktop), request, around.as_deref())
+            execute(&mut lock(desktop), request, around.as_deref(), guard)
         }
     }
 }
@@ -629,6 +680,7 @@ fn execute(
     x: &mut Desktop,
     request: Request,
     around_capture: Option<&AroundCapture>,
+    guard: &control::Guard<'_>,
 ) -> Result<(Response, Option<Vec<u8>>)> {
     let size = x.size()?;
     let on_screen = |p: [i32; 2]| -> Result<[i32; 2]> {
@@ -640,6 +692,8 @@ fn execute(
     let ok = (Response::Ok, None);
     Ok(match request {
         Request::Hello { .. } | Request::Pair { .. } | Request::PairConfirm { .. } => bail!("already connected"),
+        Request::SystemInfo => (Response::SystemInfo { details: info::details(x, size, guard.shared.backend) }, None),
+        Request::PrivateLogin { .. } => bail!("private login handled before I/O"),
         Request::Screenshot { region, max_width, max_height, cursor, format, plain } => {
             let [x0, y0, x1, y1] = region.unwrap_or([0, 0, size.0 as i32, size.1 as i32]);
             if x0 < 0 || y0 < 0 || x1 > size.0 as i32 || y1 > size.1 as i32 || x0 >= x1 || y0 >= y1 {
@@ -693,6 +747,7 @@ fn execute(
             if let Some(p) = at.map(on_screen).transpose()? {
                 x.move_to(p[0], p[1])?;
             }
+            guard.check()?;
             x.with_modifiers(modifiers.as_deref(), |x| x.click(button, count))?;
             ok
         }
@@ -706,6 +761,7 @@ fn execute(
         }
         Request::Drag { from, to, button, modifiers } => {
             let (from, to) = (on_screen(from)?, on_screen(to)?);
+            guard.check()?;
             x.with_modifiers(modifiers.as_deref(), |x| x.drag(from, to, button))?;
             ok
         }
@@ -716,6 +772,7 @@ fn execute(
             if let Some(p) = at.map(on_screen).transpose()? {
                 x.move_to(p[0], p[1])?;
             }
+            guard.check()?;
             x.with_modifiers(modifiers.as_deref(), |x| x.scroll(dx, dy))?;
             ok
         }
@@ -730,7 +787,10 @@ fn execute(
             if !(1..=MAX_REPEAT).contains(&repeat) {
                 bail!("repeat is 1 to {MAX_REPEAT}");
             }
-            x.key_combo(&combo, repeat)?;
+            for _ in 0..repeat {
+                guard.check()?;
+                x.key_combo(&combo, 1)?;
+            }
             ok
         }
         Request::HoldKey { combo, duration_ms } => {
@@ -738,7 +798,7 @@ fn execute(
             if duration > MAX_HOLD {
                 bail!("a key is held for at most {} seconds", MAX_HOLD.as_secs());
             }
-            x.hold_combo(&combo, duration)?;
+            x.hold_combo(&combo, duration, guard)?;
             ok
         }
     })
@@ -765,6 +825,8 @@ fn summarize(request: &Request) -> String {
     };
     match request {
         Request::Hello { .. } | Request::Pair { .. } | Request::PairConfirm { .. } => "Connect".into(),
+        Request::SystemInfo => "Read system information".into(),
+        Request::PrivateLogin { .. } => "Private control".into(),
         Request::Screenshot { .. } => "Look at the screen".into(),
         Request::CursorPosition => "Read the pointer position".into(),
         Request::MouseMove { x, y } => format!("Move the pointer to {x}, {y}"),

@@ -110,8 +110,8 @@ impl Linux {
         each!(self, d => d.key_combo(combo, repeat))
     }
 
-    pub fn hold_combo(&mut self, combo: &str, duration: Duration) -> Result<()> {
-        each!(self, d => d.hold_combo(combo, duration))
+    pub fn hold_combo(&mut self, combo: &str, duration: Duration, guard: &crate::control::Guard<'_>) -> Result<()> {
+        each!(self, d => d.hold_combo(combo, duration, guard))
     }
 
     /// Holds the keys of `modifiers` while `action` runs.

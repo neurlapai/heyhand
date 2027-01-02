@@ -570,6 +570,7 @@ impl Backend for X11 {
             let (watching, state) = (self.watching.clone(), state.clone());
             std::thread::spawn(move || {
                 watch(&watching, &state);
+                state.observing.store(false, Ordering::Release);
                 watching.store(false, Ordering::Relaxed);
             });
         }
@@ -601,20 +602,43 @@ fn watch(watching: &AtomicBool, state: &State) -> Option<()> {
         .filter(|device| String::from_utf8_lossy(&device.name).contains("XTEST"))
         .map(|device| device.deviceid)
         .collect();
-    let wanted = XIEventMask::RAW_MOTION | XIEventMask::RAW_BUTTON_PRESS | XIEventMask::RAW_BUTTON_RELEASE;
+    let min = conn.setup().min_keycode;
+    let keys = conn.get_keyboard_mapping(min, conn.setup().max_keycode - min + 1).ok()?.reply().ok()?;
+    let wanted = XIEventMask::RAW_KEY_PRESS
+        | XIEventMask::RAW_MOTION
+        | XIEventMask::RAW_BUTTON_PRESS
+        | XIEventMask::RAW_BUTTON_RELEASE;
     let mask = xinput::EventMask { deviceid: ALL_MASTER_DEVICES, mask: vec![wanted] };
     conn.xinput_xi_select_events(root, &[mask]).ok()?.check().ok()?;
+    state.observing.store(true, Ordering::Release);
     let real = |device: u16, source: u16| !test.contains(&device) && !test.contains(&source);
     while watching.load(Ordering::Relaxed) {
         let mut moved = None;
         loop {
             let (what, real) = match conn.poll_for_event().ok()? {
                 None => break,
+                Some(Event::XinputRawKeyPress(event)) => {
+                    if real(event.deviceid, event.sourceid) {
+                        let index = event.detail.saturating_sub(u32::from(min)) as usize
+                            * usize::from(keys.keysyms_per_keycode);
+                        state.local_input(keys.keysyms.get(index) == Some(&(0xffbd + u32::from(state.key()))));
+                    }
+                    continue;
+                }
                 Some(Event::XinputRawMotion(event)) => {
+                    if real(event.deviceid, event.sourceid) {
+                        state.local_input(false);
+                    }
                     moved = Some(real(event.deviceid, event.sourceid));
                     continue;
                 }
-                Some(Event::XinputRawButtonPress(event)) if event.detail == 1 => {
+                Some(Event::XinputRawButtonPress(event)) => {
+                    if real(event.deviceid, event.sourceid) {
+                        state.local_input(false);
+                    }
+                    if event.detail != 1 {
+                        continue;
+                    }
                     (Mouse::Down, real(event.deviceid, event.sourceid))
                 }
                 Some(Event::XinputRawButtonRelease(event)) if event.detail == 1 => {

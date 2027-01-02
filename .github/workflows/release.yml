@@ -38,7 +38,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          version="$(python3 scripts/release_notes.py)"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Version $version" >> "$GITHUB_STEP_SUMMARY"
           if [ "$GITHUB_EVENT_NAME" = push ] && gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -241,6 +241,10 @@ jobs:
       - name: Describe and sign the release
         if: steps.key.outputs.present
         run: |
+          notes="$RUNNER_TEMP/heyhand-notes"
+          version="$(python3 scripts/release_notes.py --out "$notes")"
+          test "$version" = "$VERSION"
+          app_notes="$(cat "$notes/app.txt")"
           key="$RUNNER_TEMP/release.key"
           (umask 077 && printf '%s\n' "$RELEASE_KEY" > "$key")
           trap 'rm -f "$key"' EXIT
@@ -250,13 +254,14 @@ jobs:
             case "$build" in *.dmg) ;; *) builds+=("$build") ;; esac
           done
           cargo run --release -p heyhand-release -- manifest --key "$key" --version "$VERSION" \
-            --out dist "${builds[@]}"
+            --notes="$app_notes" --out dist "${builds[@]}"
       - name: Publish the release
         if: steps.key.outputs.present
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          github_notes="$(cat "$RUNNER_TEMP/heyhand-notes/github.md")"
           scripts/release-licenses > dist/heyhand-licenses.txt
           gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Heyhand $VERSION" --generate-notes
+            --title "Heyhand $VERSION" --notes "$github_notes" --generate-notes
           echo "Published v$VERSION" >> "$GITHUB_STEP_SUMMARY"

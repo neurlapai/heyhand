@@ -1,5 +1,5 @@
 //! `heyhand` runs on the computer that has the AI. It connects to the agent on
-//! a remote computer, gives the AI an MCP URL for controlling it, and mirrors
+//! a remote computer, offers control through an MCP bridge, and mirrors
 //! the remote screen so a person can watch what the AI does.
 
 // No console window on Windows: everything is said in the app's own window.
@@ -8,7 +8,11 @@
 mod connect_ai;
 mod devices;
 mod http;
+mod integrations;
+mod login;
+mod notifications;
 mod session;
+use heyhand_core::Level;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -92,6 +96,7 @@ fn complain(message: &str) {
 
 fn run() -> Result<()> {
     let args = Args::parse();
+    let custom_config = args.config_dir.is_some();
     let config_dir = match args.config_dir {
         Some(dir) => dir,
         None => default_config_dir()?,
@@ -110,6 +115,7 @@ fn run() -> Result<()> {
     // Right after an update the copy before may still be letting go of the MCP port.
     heyhand_update::settle(&config_dir);
 
+    let bridge = integrations::Bridge::current(custom_config.then_some(config_dir.as_path()));
     let mut devices = Devices::load(&config_dir.join("devices.json"), &config_dir.join("remote"));
     let given = args.connect.as_deref().map(Pairing::parse).transpose()?.map(|pairing| devices.add(pairing));
     // What was connected when the app closed is connected again, and so is the one asked for.
@@ -134,15 +140,8 @@ fn run() -> Result<()> {
         options,
         Box::new(move |cc| {
             let (ctx, used) = (cc.egui_ctx.clone(), devices.clone());
-            // A request is the user's to answer wherever the window is, also
-            // minimized, when it draws nothing by itself.
-            let asked = ctx.clone();
-            lock(&devices).wake_with(move || {
-                asked.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                asked.send_viewport_cmd(egui::ViewportCommand::Focus);
-                asked.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
-                asked.request_repaint();
-            });
+            let (notifications, wake) = notifications::desktop(ctx.clone());
+            lock(&devices).wake_with(wake);
             // Access runs out whether or not the window is drawn.
             let timed = devices.clone();
             std::thread::spawn(move || loop {
@@ -154,6 +153,7 @@ fn run() -> Result<()> {
             let updater = heyhand_update::Updater::start(heyhand_update::Product::App, &config_dir, busy, repaint);
             Ok(Box::new(App {
                 brand: Brand::install(&cc.egui_ctx, Product::App),
+                notifications,
                 sidebar: true,
                 fit: true,
                 updater,
@@ -168,11 +168,14 @@ fn run() -> Result<()> {
                 renaming: None,
                 forgetting: None,
                 error: None,
-                connect_ai: Default::default(),
+                connect_ai: connect_ai::ConnectAi::new(bridge),
                 texture: None,
                 shown: None,
                 ring: None,
                 always: false,
+                grant: Level::Full,
+                request_key: None,
+                login: Default::default(),
                 started: Instant::now(),
             }))
         }),
@@ -185,6 +188,7 @@ const DEVICES_HEIGHT: f32 = 204.0;
 
 struct App {
     brand: Brand,
+    notifications: notifications::Desktop,
     sidebar: bool,
     fit: bool,
     /// Looks for newer versions of the app.
@@ -217,6 +221,9 @@ struct App {
     ring: Option<(f32, f32)>,
     /// Whether the box that stops the asking is ticked in the request on show.
     always: bool,
+    grant: Level,
+    request_key: Option<(u64, String)>,
+    login: login::LoginDialog,
     started: Instant,
 }
 
@@ -308,8 +315,12 @@ impl App {
     fn state(row: &Row) -> (egui::Color32, String) {
         let (color, words) = match (&row.status, row.on) {
             (_, false) => (FAINT, "Disconnected"),
+            (Status::Protected, _) => (AMBER, "Waiting for Windows"),
+            (Status::Emergency, _) => (RED, "Emergency stop"),
+            (Status::Private, _) => (CYAN, "Private control"),
+            (Status::LocalActivity, _) => (AMBER, "Local control"),
             (Status::RemotePaused, _) => (AMBER, "Paused remotely"),
-            (Status::Retrying(_), _) => (RED, "Retrying…"),
+            (Status::Retrying(_), _) => (RED, "Reconnecting…"),
             _ if row.paused => (AMBER, "Agent paused"),
             _ if row.asking.is_some() => (AMBER, "Access requested"),
             (Status::Connected { .. }, _) => match &row.ai {
@@ -329,8 +340,15 @@ impl App {
             rows.iter().find_map(|row| row.asking.as_ref().map(|(ai, reason)| (row, ai, reason)))
         else {
             self.always = false;
+            self.request_key = None;
             return;
         };
+        let Some(key) = &row.request_id else { return };
+        if self.request_key.as_ref() != Some(&(row.id, key.clone())) {
+            self.request_key = Some((row.id, key.clone()));
+            self.always = false;
+            self.grant = row.level;
+        }
         // Only an answer closes it: a press beside it or Escape must not decide for the user.
         dialog(ctx, "access-request", 380., |ui| {
             ui.horizontal(|ui| {
@@ -350,28 +368,32 @@ impl App {
                     },
                 );
             }
-            ui.add(
-                egui::Label::new(
-                    text(
-                        "It will see that computer's screen and use its mouse and keyboard until it is done or you end its access.",
-                        Weight::Medium,
-                        13.,
-                    )
-                    .color(MUTED),
-                )
-                .wrap(),
-            );
+            let limit = row.status.limit();
+            self.grant = self.grant.min(limit);
+            if limit != Level::Full {
+                ui.label(text(format!("Agent limit · {}", limit.label()), Weight::Medium, 13.).color(AMBER));
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.;
+                for (level, label) in [
+                    (Level::View, "View only · screen and system info"),
+                    (Level::Mouse, "Mouse only · view, click and scroll"),
+                    (Level::Full, "Full control · mouse and keyboard"),
+                ] {
+                    ui.add_enabled_ui(level <= limit, |ui| ui.radio_value(&mut self.grant, level, label));
+                }
+            });
             ui.checkbox(&mut self.always, text("Don't ask again for this computer", Weight::Medium, 13.))
                 .on_hover_text("You can turn asking back on in the computer's menu.");
             ui.add_space(4.);
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
                 if ui.add_sized([width, 40.], egui::Button::new("Deny").corner_radius(20)).clicked() {
-                    lock(&self.devices).answer(row.id, false, false);
+                    lock(&self.devices).answer(row.id, false, false, self.grant, key);
                     self.always = false;
                 }
                 if ui.add_sized([width, 40.], heyhand_ui::primary("Allow")).clicked() {
-                    lock(&self.devices).answer(row.id, true, self.always);
+                    lock(&self.devices).answer(row.id, true, self.always, self.grant, key);
                     self.always = false;
                 }
             });
@@ -546,6 +568,10 @@ impl App {
                     .margin(egui::Margin::symmetric(12, 10))
                     .desired_width(f32::INFINITY)
             }
+            egui::CollapsingHeader::new("Connecting to a Windows PC?").show(ui,|ui|{
+                ui.label("Open Heyhand Agent in the signed-in Windows desktop. Allow it on your trusted private network if prompted. Leave it running and use the current eight-digit code.");
+                ui.label("If pairing times out, check Windows Firewall and TCP port 7890 on that PC. Unlock the desktop and answer any Windows prompts there.");
+            });
             caption(ui, "Address");
             let secret = self.address.trim().starts_with("heyhand://");
             let address =
@@ -683,15 +709,15 @@ impl App {
                 if self.brand.tool(ui, icon, hint).clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
                 }
-                if row.on && row.status == Status::RemotePaused {
-                    ui.label(text("Paused remotely", Weight::SemiBold, 13.).color(AMBER));
+                if row.on && row.status.blocked().is_some() {
+                    ui.label(text(Self::state(row).1, Weight::SemiBold, 13.).color(AMBER));
                 } else if row.on {
                     let (icon, label) =
                         if row.paused { (Icon::Play, "Resume agent") } else { (Icon::Pause, "Pause agent") };
                     if ui
                         .add_sized([148., 40.], self.brand.action(icon, label))
                         .on_hover_text(if row.paused {
-                            "Allow AI commands again."
+                            "Allow new AI commands on this computer. Paused commands won’t replay."
                         } else {
                             "Block new AI commands on this computer. A running command can finish."
                         })
@@ -741,17 +767,23 @@ impl App {
 
     fn status(&self, ui: &mut egui::Ui, row: &Row) {
         let Some(view) = lock(&self.devices).view(row.id) else { return };
-        let gesture = lock(&view).gesture;
+        let (gesture, needs_screen) = {
+            let v = lock(&view);
+            (v.gesture, v.needs_screen)
+        };
         let (color, words) = Self::state(row);
         let connected = row.on && matches!(row.status, Status::Connected { .. });
         let message = match &row.status {
-            Status::RemotePaused if row.on => "Resume control in Heyhand Agent on the remote computer.".into(),
-            Status::Retrying(error) if row.on => format!("{error} · Retrying…"),
-            _ if row.paused => "Agent control paused".into(),
+            state if row.on && state.blocked().is_some() => state.blocked().unwrap().to_owned(),
+            Status::Retrying(error) if row.on => format!("Reconnecting · {error}"),
+            _ if row.paused => "Paused here · You can still watch the screen".into(),
             _ if connected && row.asking.is_some() => "An AI is waiting for your answer".into(),
+            _ if connected && needs_screen && row.ai.is_some() => {
+                "Waiting for the AI to take a fresh screenshot".into()
+            }
             _ if connected => match &row.ai {
                 Some(ai) if gesture.active() => format!("{ai} is controlling {}", row.label),
-                Some(ai) => format!("{ai} has access to {}", row.label),
+                Some(ai) => format!("{ai} · {} · {}", row.level.min(row.status.limit()).label(), row.label),
                 None if row.open => format!("Ready · an AI can use {} without asking", row.label),
                 None => format!("Ready · an AI has to ask before it uses {}", row.label),
             },
@@ -786,8 +818,9 @@ impl App {
             self.brand.symbol(ui, 68., egui::Color32::WHITE);
             ui.add_space(14.0);
             if let Some(row) = row {
-                if row.on && row.status == Status::RemotePaused {
-                    ui.label(text("Control paused remotely", Weight::Bold, 20.));
+                if row.on && row.status.blocked().is_some() {
+                    ui.label(text(Self::state(row).1, Weight::Bold, 20.));
+                    ui.label(text(row.status.blocked().unwrap_or_default(), Weight::Medium, 14.).color(MUTED));
                 } else if row.on {
                     ui.label(text("Waiting for the remote screen…", Weight::Bold, 20.0));
                     ui.spinner();
@@ -823,6 +856,7 @@ impl App {
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 8)))
             .show_separator_line(false)
             .show(ui, |ui| self.toolbar(ui, row));
+        self.notifications.show(ui, &self.brand);
         let Some(row) = row else {
             (self.selected, self.texture, self.shown, self.ring) = (None, None, None, None);
             self.empty(ui, None);
@@ -921,6 +955,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.login.handle_input(ctx, input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         for id in std::mem::take(&mut self.to_connect) {
             let ctx = ui.ctx().clone();
@@ -961,7 +999,11 @@ impl App {
         self.connect_ai.show(ui.ctx(), &self.brand, &self.mcp_url);
         self.add_dialog(ui.ctx());
         self.forget_dialog(ui.ctx());
-        self.request_dialog(ui.ctx());
+        let pending = lock(&self.devices).pending_login();
+        if pending.is_none() {
+            self.request_dialog(ui.ctx());
+        }
+        self.login.show(ui.ctx(), &self.brand, pending);
     }
 }
 

@@ -265,7 +265,7 @@ impl Windows {
         pressed
     }
 
-    pub fn hold_combo(&mut self, combo: &str, duration: Duration) -> Result<()> {
+    pub fn hold_combo(&mut self, combo: &str, duration: Duration, guard: &crate::control::Guard<'_>) -> Result<()> {
         let strokes = strokes(combo)?;
         press(&strokes, true)?;
         // Windows repeats a held key only for a real keyboard, so repeat it here.
@@ -273,7 +273,9 @@ impl Windows {
         let mut wait = REPEAT_DELAY;
         let repeated = loop {
             let left = end.saturating_duration_since(Instant::now());
-            sleep(wait.min(left));
+            if let Err(err) = guard.sleep(wait.min(left)) {
+                break Err(err);
+            }
             match strokes.last() {
                 Some(last) if left > wait => {
                     if let Err(e) = key(*last, true) {
@@ -355,11 +357,11 @@ fn key(stroke: Stroke, down: bool) -> Result<()> {
 
 /// Fails while Windows shows the lock screen or a UAC prompt. Those live on a
 /// separate desktop, where this program can neither look nor type.
-fn reachable() -> Result<()> {
+pub(crate) fn reachable() -> Result<()> {
     const DESKTOP_READOBJECTS: u32 = 0x0001;
     let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
     if desktop.is_null() {
-        bail!("the computer is locked or showing a Windows security prompt: someone has to sign in or answer it there");
+        bail!(heyhand_core::PROTECTED);
     }
     unsafe { CloseDesktop(desktop) };
     Ok(())
@@ -391,7 +393,7 @@ fn tap(strokes: &[Stroke]) -> Result<()> {
 
 /// The keyboard layout of the window that has the focus, which is the one that
 /// will interpret the keys.
-fn foreground_layout() -> HKL {
+pub(crate) fn foreground_layout() -> HKL {
     unsafe { GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), null_mut())) }
 }
 

@@ -68,10 +68,11 @@ computer. It finds the app by itself, so there is no URL or pairing link to
 copy, and the app's rules apply unchanged: every paired computer is
 available, and you approve each [access request](desktop.md#access-requests).
 
-Replace the executable path with the absolute path on your system.
+Use [Connect your AI](desktop.md#connect-your-ai) for automatic setup.
+For manual setup, replace the executable path with the absolute path on your system.
 
 ```sh
-claude mcp add heyhand -- /path/to/heyhand mcp
+claude mcp add --scope user heyhand -- /path/to/heyhand mcp
 # on macOS: "/Applications/Heyhand.app/Contents/MacOS/heyhand" mcp
 ```
 
@@ -107,15 +108,43 @@ For the desktop MCP server, call `list_devices`, request access to the target,
 then take a screenshot. With multiple computers, pass the name in `device`
 on each call after `list_devices`. Release access when finished.
 
-Coordinates refer to pixels of the latest full screenshot. The long side
-is capped at 1366 pixels by default. The CLI accepts `--max-edge` and maps
-coordinates back to the remote display.
+Coordinates refer to pixels of the latest full screenshot. The default
+longest side is 1366 pixels. For a single MCP screenshot, set `max_edge`
+to an integer from 640 to 2048. The standalone CLI uses `--max-edge`.
+
+MCP clicks, drags, button releases, scrolling, typing, keys and waits return
+a fresh screenshot by default. Set `capture: false` for intermediate actions.
+For `mouse_move` and `left_mouse_down`, opt in with `capture: true`. These
+automatic screenshots use the default size.
+
+If an action succeeds but the image fails, request a screenshot separately.
+Repeating the action could submit a form or type the same text twice.
+Take a fresh screenshot after a pause. While reconnecting, check
+`list_devices` and wait. After reconnecting or returning from a handoff,
+a full `screenshot` is required before further input. A `zoom` cannot replace it.
+
+At a sign-in prompt, call `request_login` and wait. If the result is pending
+after 45 seconds, repeat the same call. Never request secrets in chat. Stop
+if the user cancels. After the user resumes, inspect a fresh screenshot.
+
+For a decision the user should make, call `request_assistance` with a short
+`reason`, such as “Choose the workspace you want to use.” Repeat the same
+call only while pending. Wait for the user to resume and verify the result.
+Do not treat resuming as permission to perform a new action.
+
+The Agent’s maximum access setting applies to direct CLI commands. They
+authenticate with a pairing link and do not use the app’s MCP approval
+dialog. The console host has no Resume button. Restart it locally after an
+interrupted private session, once the screen is safe.
 
 | Tool | Inputs and behavior |
 | --- | --- |
 | `list_devices` | Lists computer names, status and screen size. |
 | `request_access` | Optional `name` and `reason`. The desktop app may ask for approval. |
 | `release_access` | Gives up control of the selected computer. |
+| `get_system_info` | Reports OS, backend, resolution, scaling percentage, keyboard layout and locale. Unavailable details are null. |
+| `request_login` | Asks the user to [sign in privately](desktop.md#private-sign-in). Full control required. Accepts only the optional `device` argument. |
+| `request_assistance` | [Hand over a step](desktop.md#human-assistance). Requires full control, a one-line `reason` of up to 140 characters and optionally `device`. |
 | `screenshot` | Captures the full screen. |
 | `zoom` | `region` as `[x0, y0, x1, y1]` |
 | `left_click`, `right_click`, `middle_click`, `double_click`, `triple_click` | Optional `coordinate` and modifier keys in `text` |

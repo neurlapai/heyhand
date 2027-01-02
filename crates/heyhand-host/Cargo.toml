@@ -6,6 +6,7 @@ license.workspace = true
 description = "Daemon for the remote machine: captures the screen and injects mouse and keyboard input"
 
 [dependencies]
+zeroize = "1"
 heyhand-core = { path = "../heyhand-core" }
 anyhow.workspace = true
 serde_json.workspace = true

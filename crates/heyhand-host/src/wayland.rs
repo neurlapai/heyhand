@@ -278,6 +278,9 @@ impl Wayland {
         }
     }
 
+    pub fn logical_width(&self) -> Option<u32> {
+        self.layout.and_then(|(w, _)| u32::try_from(w).ok()).filter(|w| *w > 0)
+    }
     pub fn size(&self) -> Result<(u32, u32)> {
         let shot = self.shot()?;
         Ok((shot.width, shot.height))
@@ -444,12 +447,12 @@ impl Wayland {
         pressed
     }
 
-    pub fn hold_combo(&mut self, combo: &str, duration: Duration) -> Result<()> {
+    pub fn hold_combo(&mut self, combo: &str, duration: Duration, guard: &crate::control::Guard<'_>) -> Result<()> {
         let presses = self.for_combo(combo)?;
         self.press(&presses)?;
-        sleep(duration);
+        let result = guard.sleep(duration);
         self.release(&presses);
-        Ok(())
+        result
     }
 
     /// Presses the keys of `modifiers`, to be let go with [`Self::release_modifiers`].

@@ -7,11 +7,15 @@ discussion do not require a contributor agreement.
 
 ## Send a change
 
-1. Branch from `dev`. Keep the change focused and include tests where
+1. [Open an issue](https://github.com/neurlapai/heyhand/issues) or comment on
+   an existing one. Describe what you want to change and ask to be added to
+   the approved contributor list. Wait for a maintainer to confirm. PRs from
+   unapproved accounts close automatically.
+2. Fork the repository and branch from `dev`. Keep the change focused and include tests where
    appropriate. Follow the [development guide](docs/development.md#checks).
-2. Open a pull request against `dev`. Explain what changed and how you tested
+3. Open a pull request against `dev`. Explain what changed and how you tested
    it. Identify co-authors and any third-party files, sources and licenses.
-3. For each external contribution, read the [Heyhand CLA](CLA.md) on the
+4. For each external contribution, read the [Heyhand CLA](CLA.md) on the
    target branch. Post the [individual or organization statement](CLA.md#6-acceptance)
    in a separate comment on that pull request. Each contributor signs for
    their own work unless an authorized representative covers it. If you
@@ -43,11 +47,48 @@ including the @. Do not post private authorization documents.
 
 ## Maintainers
 
-The [workflow](.github/workflows/cla.yml) uses the trusted default branch
-and posts **Heyhand CLA** on the PR head commit. Require that status on
-`dev` in GitHub branch protection or a ruleset when available. A failed
-status alone does not prevent merging. After changing the agreement,
-bump the version in the document and both statements and recheck open PRs.
+### Approve a contributor
+
+Approval lets an account submit PRs from a fork. It grants no repository write
+access and does not waive the CLA. Check the account that opened the issue
+with `gh api users/USERNAME --jq '{id,login}'`.
+
+In **Settings → Secrets and variables → Actions → Variables**, edit the
+repository variable `HEYHAND_APPROVED_CONTRIBUTORS`. Add the numeric account
+ID as a JSON key and the public login as its label. Keep the owner entry.
+For example, a list with one additional contributor looks like this.
+
+```json
+{"22178197":"ralmalki","123456":"example"}
+```
+
+Remove an ID to revoke approval. Only the IDs determine eligibility. An empty
+or invalid list stops the check without closing PRs. After editing, run
+**Actions → Approved contributors → Run workflow** on `dev` to recheck open
+PRs immediately. Previously closed PRs can be reopened after approval.
+
+The [gate](.github/workflows/contributors.yml) checks open PRs from the
+default branch when GitHub requests the Test workflow and twice an hour as
+a fallback. It reads PR metadata without checking out PR code. The Test
+workflow also checks the opener before starting platform builds. Run
+`bash scripts/test_contributors.sh` to test both checks locally.
+
+Both protected branches require contributor approval and the three platform
+checks. Merge contributions into `dev` after reviewing the change and the
+CLA result. Release through a PR from `dev` to `prod` with a new version.
+
+### Verify the CLA
+
+The [verifier](.github/workflows/cla.yml) posts **Heyhand CLA** on the PR
+head commit. For branches in this repository it checks out the PR’s base
+revision. For forks and Dependabot, GitHub signals a default-branch check
+when it requests the [read-only CLA tests](.github/workflows/cla-tests.yml).
+The verifier matches the source repository, branch and commit against open
+PRs into `dev`. It ignores test output and artifacts. Comment events also
+run the verifier from the default branch.
+
+Keep **Heyhand CLA** required on `dev`. After changing the agreement, bump
+the version in the document and both statements and recheck open PRs.
 
 - The company exemption covers only `@ralmalki` (by account ID) when
   opening a PR from this repository for Neurlap AI LLC’s own work.
