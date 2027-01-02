@@ -14,6 +14,7 @@
 
 <p align="center">
   <a href="https://github.com/neurlapai/heyhand/releases"><strong>Releases</strong></a> &nbsp; · &nbsp;
+  <a href="CHANGELOG.md">Changelog</a> &nbsp; · &nbsp;
   <a href="#quick-start">Quick&nbsp;start</a> &nbsp; · &nbsp;
   <a href="#examples">Examples</a> &nbsp; · &nbsp;
   <a href="docs/cli.md">MCP&nbsp;&amp;&nbsp;CLI</a> &nbsp; · &nbsp;

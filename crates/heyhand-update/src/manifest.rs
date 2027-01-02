@@ -18,7 +18,7 @@ pub const SIGNATURE: &str = "heyhand-update.json.sig";
 pub struct Manifest {
     /// The version the release brings, as `1.2.3`.
     pub version: String,
-    /// A line or two on what is new.
+    /// Plain-text release notes displayed by both desktop apps.
     #[serde(default)]
     pub notes: String,
     pub assets: Vec<Asset>,

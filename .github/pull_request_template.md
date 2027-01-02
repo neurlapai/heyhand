@@ -1,6 +1,7 @@
 ## Change
 
-Describe the change and why it helps.
+Describe the change and why it helps. For user-visible changes, add a short
+bullet to the upcoming release in `CHANGELOG.md`.
 
 ## Verification
 
