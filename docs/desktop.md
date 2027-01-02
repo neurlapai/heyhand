@@ -139,12 +139,17 @@ If you move the app, update the executable path in that entry.
 
 Once paired, you can view the screen. The client shows **Ready** and the Agent
 shows **Connected**. Your AI calls `request_access` before it can use the
-computer. Heyhand brings the request to the front, including the selected
-computer, client name and any reason supplied by the AI.
+computer. Heyhand shows the selected computer, client name and the AI’s reason.
+
+When Heyhand is minimized or in the background, it sends a desktop
+notification for access, private sign-in, human assistance or a dropped
+connection. Open Heyhand to review requests. Notifications leave out computer
+names, addresses and the AI’s message. Your OS notification settings apply.
+On macOS, use the installed app and allow notifications when prompted.
 
 Choose **View only** for screenshots, pointer position and system info.
 **Mouse only** adds pointer actions without keyboard modifiers. **Full control**
-also allows typing, shortcuts and private sign-in. Remembering approval saves
+also allows typing, shortcuts, private sign-in and human assistance. Remembering approval saves
 that level for future AI clients on this computer. Mouse clicks can still
 change data, including via an on-screen keyboard.
 
@@ -169,7 +174,7 @@ approval is on. Allowing transfers control. After a minute of inactivity,
 automatic approval can transfer control without prompting.
 
 Access ends when the AI calls `release_access`, the MCP session closes, you
-choose **End AI access**, the computer disconnects or 15 minutes pass without
+choose **End AI access**, you disconnect the computer or 15 minutes pass without
 a call. The Agent returns to **Connected** if the computer is still paired and
 online. Older clients that don’t identify an AI count as controlling from
 their first action.
@@ -198,6 +203,30 @@ It cannot verify the site, prevent focus changes or protect against other
 software that can read either desktop. Use only trusted computers, AI clients
 and pages. Never put credentials in chat. The AI may see personal information
 on the next screen and can use the signed-in account within its access level.
+
+### Human assistance
+
+Ask your AI to call `request_assistance` when a step needs your judgment.
+For example, you might want to choose the right workspace yourself.
+Use version 0.1.2 or later on both computers with **Full control**.
+
+1. Review the reason and the computer in Heyhand. Choose **Take over** or **Cancel**.
+2. Click and type directly in the private preview. AI input and screenshots
+   are blocked while you work. The same limits as private sign-in apply.
+3. Hide anything sensitive, then choose **Resume AI**. The AI receives a
+   status and must take a new screenshot before acting. Resuming gives
+   control back without endorsing the AI’s proposed next action.
+
+Use **Cancel and stop** to end an active handoff. The remote owner must
+resume control in the Agent after an interrupted private session.
+
+### Reconnecting
+
+After an unexpected drop, Heyhand clears the preview and retries after 1, 2,
+4 and then 8 seconds between attempts. An existing approval stays with the
+same MCP session until it expires or ends. No interrupted input is replayed.
+The AI must take a fresh full screenshot before acting again. Check what
+happened before repeating a step such as submitting a form.
 
 ### Pause or stop
 

@@ -71,6 +71,10 @@ For a login page, tell your AI to call `request_login` and wait. Enter details
 in [Heyhand’s private sign-in dialog](docs/desktop.md#private-sign-in).
 Resume only after sensitive information is off screen.
 
+For a step that needs your judgment, your AI can call
+[`request_assistance`](docs/desktop.md#human-assistance). Take over the
+screen and choose **Resume AI** when you’re ready.
+
 ## Build from source
 
 Requires Rust 1.94.1 or later, a C compiler and

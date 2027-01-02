@@ -20,7 +20,7 @@ pub const PROTECTED: &str =
     "Windows is locked or waiting for local approval. Wait for the user on the remote computer.";
 pub const TAKEN_OVER: &str = "Local activity detected. Wait for the user to resume control in Heyhand Agent.";
 pub const EMERGENCY: &str = "Emergency stop. The local user must resume and approve a new session.";
-pub const PRIVATE: &str = "Private sign-in in progress. Wait for the user to finish in Heyhand.";
+pub const PRIVATE: &str = "Private control in progress. Wait for the user to finish in Heyhand.";
 
 /// Ordered by capability. The Agent always enforces its own upper bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]

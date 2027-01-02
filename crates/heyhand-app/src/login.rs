@@ -25,6 +25,11 @@ enum Phase {
     Cancelled,
     Failed,
 }
+impl Phase {
+    fn pending(self) -> bool {
+        matches!(self, Phase::Prompt | Phase::Starting | Phase::Active | Phase::Resuming)
+    }
+}
 const MAX_INPUTS: usize = 128;
 const MAX_TEXT: usize = 1024;
 
@@ -46,14 +51,27 @@ impl State {
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub enum Purpose {
+    Login,
+    Assistance(String),
+}
+
+pub struct Reply {
+    pub message: &'static str,
+    pub pending: bool,
+}
+
 pub struct SignIn {
+    pub purpose: Purpose,
     pairing: Pairing,
     state: Mutex<State>,
     changed: Condvar,
 }
 impl SignIn {
-    pub fn new(pairing: Pairing) -> Self {
+    pub fn new(pairing: Pairing, purpose: Purpose) -> Self {
         Self {
+            purpose,
             pairing,
             state: Mutex::new(State {
                 phase: Phase::Prompt,
@@ -66,7 +84,7 @@ impl SignIn {
         }
     }
     pub fn pending(&self) -> bool {
-        matches!(lock(&self.state).phase, Phase::Prompt | Phase::Starting | Phase::Active | Phase::Resuming)
+        lock(&self.state).phase.pending()
     }
     fn finish(&self, phase: Phase) {
         let mut s = lock(&self.state);
@@ -81,21 +99,28 @@ impl SignIn {
     pub fn cancel(&self) {
         self.finish(Phase::Cancelled)
     }
-    pub fn wait(&self, timeout: Duration) -> &'static str {
-        let (state, _) = self
-            .changed
-            .wait_timeout_while(lock(&self.state), timeout, |s| {
-                matches!(s.phase, Phase::Prompt | Phase::Starting | Phase::Active | Phase::Resuming)
-            })
-            .unwrap();
-        match state.phase {
-            Phase::Done => "User resumed control after private sign-in. Take a fresh screenshot.",
-            Phase::Failed => {
-                "Private sign-in unavailable or interrupted. Check Heyhand. Never collect credentials in chat."
+    // Return the phase and its message from the same observation. A handoff
+    // completed just after a timeout must still be available to the next poll.
+    pub fn wait(&self, timeout: Duration) -> Reply {
+        let (state, _) = self.changed.wait_timeout_while(lock(&self.state), timeout, |s| s.phase.pending()).unwrap();
+        let message = if matches!(self.purpose, Purpose::Assistance(_)) {
+            match state.phase {
+                Phase::Done => "User returned control. Take a fresh screenshot and verify the result before continuing. No further action was approved.",
+                Phase::Cancelled => "User cancelled assistance. Stop and wait for instructions.",
+                Phase::Failed => "Assistance interrupted. Stop and ask the user to check Heyhand.",
+                _ => "Assistance pending. Wait and call request_assistance again with the same reason.",
             }
-            Phase::Cancelled => "User cancelled sign-in. Stop and wait for instructions.",
-            _ => "Private sign-in pending. Wait and call request_login again. Never ask for credentials.",
-        }
+        } else {
+            match state.phase {
+                Phase::Done => "User resumed control after private sign-in. Take a fresh screenshot.",
+                Phase::Failed => {
+                    "Private sign-in unavailable or interrupted. Check Heyhand. Never collect credentials in chat."
+                }
+                Phase::Cancelled => "User cancelled sign-in. Stop and wait for instructions.",
+                _ => "Private sign-in pending. Wait and call request_login again. Never ask for credentials.",
+            }
+        };
+        Reply { message, pending: state.phase.pending() }
     }
     fn start(self: &Arc<Self>, ctx: egui::Context) {
         let mut state = lock(&self.state);
@@ -265,7 +290,11 @@ impl LoginDialog {
                 ui.spacing_mut().item_spacing.y = 10.;
                 ui.horizontal(|ui| {
                     ui.add(brand.glyph(Icon::Lock, 21., ICE));
-                    ui.label(text("Private sign-in", Weight::Bold, 20.));
+                    let title = match sign.purpose {
+                        Purpose::Login => "Private sign-in",
+                        Purpose::Assistance(_) => "You have control",
+                    };
+                    ui.label(text(title, Weight::Bold, 20.));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(text("AI paused", Weight::SemiBold, 13.).color(ICE)).on_hover_text(&ai);
                         heyhand_ui::dot(ui, ICE, 3.);
@@ -323,7 +352,10 @@ impl LoginDialog {
                     let hint = self.warning.unwrap_or(if self.keyboard.is_some() {
                         "Hide sensitive details before resuming."
                     } else {
-                        "Check the site, then click a field and type."
+                        match sign.purpose {
+                            Purpose::Login => "Check the site, then click a field and type.",
+                            Purpose::Assistance(_) => "Click and type directly on the screen.",
+                        }
                     });
                     ui.label(text(hint, Weight::Medium, 13.).color(if self.warning.is_some() {
                         heyhand_ui::AMBER
@@ -358,8 +390,20 @@ impl LoginDialog {
             ui.painter().circle_filled(badge.center(), 25., ACCENT);
             brand.glyph(Icon::Lock, 24., ICE).paint_at(ui, badge.shrink(13.));
             ui.add_space(2.);
-            ui.label(text("Private sign-in", Weight::Bold, 22.));
-            ui.label(text(format!("{ai} is waiting for you to sign in."), Weight::Medium, 14.).color(MUTED));
+            match &sign.purpose {
+                Purpose::Login => {
+                    ui.label(text("Private sign-in", Weight::Bold, 22.));
+                    ui.label(text(format!("{ai} is waiting for you to sign in."), Weight::Medium, 14.).color(MUTED));
+                }
+                Purpose::Assistance(reason) => {
+                    ui.label(text("Your help is needed", Weight::Bold, 22.));
+                    ui.label(text(format!("{ai} asks"), Weight::Medium, 14.).color(MUTED));
+                    ui.add(egui::Label::new(text(format!("“{reason}”"), Weight::Medium, 15.)).wrap());
+                    ui.label(
+                        text("AI input and screenshots pause while you take over.", Weight::Medium, 13.).color(MUTED),
+                    );
+                }
+            }
             ui.add_space(4.);
             let arrow = if self.details { Icon::Down } else { Icon::Next };
             let target = egui::Button::new((
@@ -380,7 +424,7 @@ impl LoginDialog {
                 self.details = !self.details;
             }
             if self.details {
-                let note = "Heyhand blocks AI input and screenshots during sign-in. \
+                let note = "Heyhand blocks AI input and screenshots during private control. \
                     Only use a trusted computer and site. Other apps there may see what you enter.";
                 ui.label(text(note, Weight::Medium, 13.).color(MUTED));
             }
@@ -393,7 +437,16 @@ impl LoginDialog {
             }
             if phase == Phase::Starting {
                 ui.add_enabled(false, primary("Connecting…").min_size(egui::vec2(width, 44.)));
-            } else if ui.add_sized([width, 44.], primary("Start sign-in")).clicked() {
+            } else if ui
+                .add_sized(
+                    [width, 44.],
+                    primary(match sign.purpose {
+                        Purpose::Login => "Start sign-in",
+                        Purpose::Assistance(_) => "Take over",
+                    }),
+                )
+                .clicked()
+            {
                 sign.start(ui.ctx().clone());
             }
         });
@@ -410,19 +463,22 @@ mod tests {
     use egui::{vec2, OutputCommand, Pos2, RawInput, Rect};
 
     fn prompt() -> Arc<SignIn> {
-        Arc::new(SignIn::new(Pairing { host: "127.0.0.1".into(), port: 0, fingerprint: [0; 32], token: String::new() }))
+        Arc::new(SignIn::new(
+            Pairing { host: "127.0.0.1".into(), port: 0, fingerprint: [0; 32], token: String::new() },
+            Purpose::Login,
+        ))
     }
 
     #[test]
     fn pending_is_retryable_and_cancellation_discards_queued_input() {
         let sign = prompt();
-        assert!(sign.wait(Duration::ZERO).contains("pending"));
+        assert!(sign.wait(Duration::ZERO).message.contains("pending"));
         assert!(sign.pending());
         lock(&sign.state).inputs.push_back(Input::Text(Zeroizing::new("dummy-secret".into())));
         sign.cancel();
         sign.finish(Phase::Done);
         assert!(lock(&sign.state).inputs.is_empty());
-        assert!(sign.wait(Duration::ZERO).contains("cancelled"));
+        assert!(sign.wait(Duration::ZERO).message.contains("cancelled"));
         assert!(!sign.pending());
     }
 
@@ -488,6 +544,25 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn assistance_shows_the_reason_only_to_the_user() {
+        let mut view = Preview::new();
+        let reason = "Pick the right workspace";
+        view.sign = Arc::new(SignIn::new(view.sign.pairing.clone(), Purpose::Assistance(reason.into())));
+        for _ in 0..4 {
+            view.labels();
+        }
+        let labels = view.labels();
+        assert!(labels.contains_key("Take over"));
+        assert!(!labels.contains_key("Start sign-in"));
+        assert!(labels.keys().any(|s| s.contains(reason)));
+        let reply = view.sign.wait(Duration::ZERO);
+        assert!(reply.pending && reply.message.contains("request_assistance"));
+        view.click("Cancel");
+        assert!(view.sign.wait(Duration::ZERO).message.contains("cancelled"));
+        assert!(!view.sign.wait(Duration::ZERO).message.contains(reason));
     }
 
     #[test]

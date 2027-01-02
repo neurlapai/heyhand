@@ -1,6 +1,8 @@
 //! The remote computers the app knows: which there are, what each is called,
 //! which are connected, and which of them a tool call from the AI is for.
 
+use crate::login::Purpose;
+use crate::notifications::{Notice, Waker};
 use crate::session::{lock, Session, SharedView, Status, View};
 use anyhow::{anyhow, bail, Result};
 use heyhand_cli::computer::Output;
@@ -148,8 +150,8 @@ pub struct Devices {
     list: Vec<Device>,
     file: PathBuf,
     next_id: u64,
-    /// Wakes the window when an AI asks for a computer.
-    waker: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Sends desktop alerts for new requests and unexpected connection loss.
+    waker: Option<Waker>,
 }
 
 pub type Shared = Arc<Mutex<Devices>>;
@@ -299,9 +301,9 @@ impl Devices {
         id
     }
 
-    /// Has `waker` called when an AI asks for a computer, from the thread of its call.
-    pub fn wake_with(&mut self, waker: impl Fn() + Send + Sync + 'static) {
-        self.waker = Some(Box::new(waker));
+    /// Install before connecting so the mirror and MCP workers share the same sender.
+    pub fn wake_with(&mut self, waker: impl Fn(Notice) + Send + Sync + 'static) {
+        self.waker = Some(Arc::new(waker));
     }
 
     /// Answers the AI that is asking for a device. Letting it on takes the
@@ -413,8 +415,9 @@ impl Devices {
         // connecting again must not hand control back.
         let paused = self.find(id).and_then(|d| d.session.as_ref()).is_some_and(|s| s.paused());
         self.disconnect_quietly(id);
+        let waker = self.waker.clone();
         if let Some(device) = self.find_mut(id) {
-            let session = Session::start(device.pairing.clone(), device.view.clone(), repaint);
+            let session = Session::start(device.pairing.clone(), device.view.clone(), repaint, waker);
             if paused {
                 session.set_paused(true);
             }
@@ -548,8 +551,14 @@ impl Devices {
                     (state, true) if state.blocked().is_some() => state.blocked().unwrap().into(),
                     _ if row.paused => "agent control paused by the user".to_owned(),
                     (Status::Connected { width, height, .. }, true) => {
-                        format!("connected, screen {width} x {height}")
+                        let hint = if lock(&device.view).needs_screen {
+                            "; take a fresh `screenshot` before acting"
+                        } else {
+                            ""
+                        };
+                        format!("connected, screen {width} x {height}{hint}")
                     }
+                    (Status::Retrying(_), true) => "reconnecting; wait, then take a fresh `screenshot`".into(),
                     (_, true) => "connecting: not reachable right now".to_owned(),
                     (_, false) => "not connected: the user has to connect it in the Heyhand app".to_owned(),
                 };
@@ -598,18 +607,12 @@ pub fn run_tool(devices: &Shared, caller: &Caller, name: &str, input: &Value) ->
                 "you have not been let onto {label:?}: call `request_access` first, and wait for the user to allow it"
             ),
         }
-        let login = if name == mcp::LOGIN {
+        let login = if matches!(name, mcp::LOGIN | mcp::ASSISTANCE) {
             if !device.access.as_ref().is_some_and(|a| a.level == Level::Full) {
-                bail!("Private sign-in requires full control.")
+                bail!("Full control is required to hand over the screen.")
             }
-            if input.as_object().is_none_or(|args| args.keys().any(|k| k != DEVICE)) {
-                bail!("Only device is accepted for private sign-in.")
-            }
-            let login = session.request_login()?;
-            if let Some(wake) = &list.waker {
-                wake();
-            }
-            Some(login)
+            let purpose = handoff(name, input)?;
+            Some(session.request_handoff(purpose)?)
         } else {
             None
         };
@@ -617,13 +620,13 @@ pub fn run_tool(devices: &Shared, caller: &Caller, name: &str, input: &Value) ->
     };
     if let Some(login) = login {
         let result = login.wait(ANSWER_WAIT);
-        if !login.pending() {
+        if !result.pending {
             let mut slot = lock(&session.login);
             if slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, &login)) {
                 *slot = None;
             }
         }
-        return Ok(Output::Text(result.into()));
+        return Ok(Output::Text(result.message.into()));
     }
     // The rest of the input is the tool's own.
     let mut input = input.clone();
@@ -637,7 +640,7 @@ pub fn run_tool(devices: &Shared, caller: &Caller, name: &str, input: &Value) ->
 fn request(devices: &Shared, caller: &Caller, id: u64, session: &Session, input: &Value) -> Result<Output> {
     let said = input.get(mcp::NAME).and_then(Value::as_str);
     let ai = mcp::label(said, caller.client.as_deref()).unwrap_or_else(|| UNNAMED.to_owned());
-    let reason = input.get(mcp::REASON).and_then(Value::as_str).and_then(|reason| brief(reason, REASON_MAX));
+    let reason = input.get(mcp::REASON).and_then(Value::as_str).and_then(|reason| brief(reason, mcp::REASON_MAX));
     let gone = || anyhow!("the computer was removed from the Heyhand app");
     let declined =
         || anyhow!("The user declined: you may not use this computer. Do not ask again unless they tell you to.");
@@ -693,7 +696,7 @@ fn request(devices: &Shared, caller: &Caller, id: u64, session: &Session, input:
         if !asked_already {
             session.note(format!("{ai} asks for access"), false);
             if let Some(waker) = &list.waker {
-                waker();
+                waker(Notice::Access);
             }
         }
     }
@@ -724,8 +727,29 @@ fn request(devices: &Shared, caller: &Caller, id: u64, session: &Session, input:
     }
 }
 
-/// The most characters of an AI's reason that are shown.
-const REASON_MAX: usize = 140;
+fn handoff(name: &str, input: &Value) -> Result<Purpose> {
+    let args = input.as_object().ok_or_else(|| anyhow!("Expected an object."))?;
+    if args.get(DEVICE).is_some_and(|v| !v.is_string()) {
+        bail!("Expected a computer name.");
+    }
+    if name == mcp::LOGIN {
+        if args.keys().any(|k| k != DEVICE) {
+            bail!("Only device is accepted for private sign-in.");
+        }
+        return Ok(Purpose::Login);
+    }
+    if args.keys().any(|k| k != DEVICE && k != mcp::REASON) {
+        bail!("Only device and reason are accepted for assistance.");
+    }
+    let reason = args.get(mcp::REASON).and_then(Value::as_str).unwrap_or_default();
+    if reason.trim().is_empty()
+        || reason.chars().count() > mcp::REASON_MAX
+        || reason.chars().any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    {
+        bail!("Give one short reason for assistance (up to {} characters).", mcp::REASON_MAX);
+    }
+    Ok(Purpose::Assistance(reason.split_whitespace().collect::<Vec<_>>().join(" ")))
+}
 
 /// Text on one line, cut to `max` characters. `None` if nothing is left.
 fn brief(text: &str, max: usize) -> Option<String> {
@@ -759,6 +783,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Devices::load(&dir.join("devices.json"), &dir.join("remote"))
+    }
+
+    #[test]
+    fn assistance_requires_a_short_plain_reason_and_no_extra_fields() {
+        for input in [
+            json!({}),
+            json!({"reason":"  "}),
+            json!({"reason":"a".repeat(141)}),
+            json!({"reason":"one\ntwo"}),
+            json!({"reason":"help","coordinate":[1,2]}),
+            json!({"reason":"help","device":true}),
+        ] {
+            assert!(handoff(mcp::ASSISTANCE, &input).is_err());
+        }
+        let args = json!({"device":"Lab", "reason":" Choose   a workspace "});
+        assert!(handoff(mcp::LOGIN, &args).is_err());
+        assert!(matches!(handoff(mcp::ASSISTANCE, &args),Ok(Purpose::Assistance(r)) if r=="Choose a workspace"));
     }
 
     #[test]
@@ -866,6 +907,8 @@ mod tests {
     #[test]
     fn an_ai_acts_only_after_the_user_lets_it_on() {
         let mut list = devices("access");
+        let (tx, notices) = std::sync::mpsc::channel();
+        list.wake_with(move |notice| tx.send(notice).unwrap());
         let a = list.add(pairing("127.0.0.1"));
         // Nothing answers at the address; that the call gets as far as the network is what is checked.
         list.connect(a, || {});
@@ -900,6 +943,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         };
         assert!(call("one", LIST_DEVICES).contains("waiting for approval"));
+        assert_eq!(notices.try_recv().unwrap(), Notice::Access);
         assert_eq!(seen, ("Claude Code".to_owned(), Some("Check the build".to_owned())));
         lock(&shared).answer(a, false, false, Level::Full, "one");
         assert!(asking.join().unwrap().unwrap_err().contains("declined"));

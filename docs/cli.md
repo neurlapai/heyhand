@@ -119,11 +119,18 @@ automatic screenshots use the default size.
 
 If an action succeeds but the image fails, request a screenshot separately.
 Repeating the action could submit a form or type the same text twice.
-Take a fresh screenshot after a pause or reconnect.
+Take a fresh screenshot after a pause. While reconnecting, check
+`list_devices` and wait. After reconnecting or returning from a handoff,
+a full `screenshot` is required before further input. A `zoom` cannot replace it.
 
 At a sign-in prompt, call `request_login` and wait. If the result is pending
 after 45 seconds, repeat the same call. Never request secrets in chat. Stop
 if the user cancels. After the user resumes, inspect a fresh screenshot.
+
+For a decision the user should make, call `request_assistance` with a short
+`reason`, such as “Choose the workspace you want to use.” Repeat the same
+call only while pending. Wait for the user to resume and verify the result.
+Do not treat resuming as permission to perform a new action.
 
 The Agent’s maximum access setting applies to direct CLI commands. They
 authenticate with a pairing link and do not use the app’s MCP approval
@@ -137,6 +144,7 @@ interrupted private session, once the screen is safe.
 | `release_access` | Gives up control of the selected computer. |
 | `get_system_info` | Reports OS, backend, resolution, scaling percentage, keyboard layout and locale. Unavailable details are null. |
 | `request_login` | Asks the user to [sign in privately](desktop.md#private-sign-in). Full control required. Accepts only the optional `device` argument. |
+| `request_assistance` | [Hand over a step](desktop.md#human-assistance). Requires full control, a one-line `reason` of up to 140 characters and optionally `device`. |
 | `screenshot` | Captures the full screen. |
 | `zoom` | `region` as `[x0, y0, x1, y1]` |
 | `left_click`, `right_click`, `middle_click`, `double_click`, `triple_click` | Optional `coordinate` and modifier keys in `text` |

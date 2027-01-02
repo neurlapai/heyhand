@@ -826,7 +826,7 @@ fn summarize(request: &Request) -> String {
     match request {
         Request::Hello { .. } | Request::Pair { .. } | Request::PairConfirm { .. } => "Connect".into(),
         Request::SystemInfo => "Read system information".into(),
-        Request::PrivateLogin { .. } => "Private login".into(),
+        Request::PrivateLogin { .. } => "Private control".into(),
         Request::Screenshot { .. } => "Look at the screen".into(),
         Request::CursorPosition => "Read the pointer position".into(),
         Request::MouseMove { x, y } => format!("Move the pointer to {x}, {y}"),

@@ -576,11 +576,9 @@ impl App {
             ),
             #[cfg(windows)]
             Ok(_) if heyhand_host::windows_protected() => (AMBER, "Waiting for Windows", heyhand_core::PROTECTED),
-            Ok(server) if server.private_login() => (
-                CYAN,
-                "Private sign-in",
-                "Only the person signing in can use the private screen. Other connections are blocked.",
-            ),
+            Ok(server) if server.private_login() => {
+                (CYAN, "Private control", "A person has taken over the screen. Other Heyhand connections are blocked.")
+            }
             Ok(server) if who.is_some() => {
                 words = format!("{} · Agent limit: {}", who.unwrap_or_default(), server.limit().label());
                 (GREEN, "Control active", words.as_str())

@@ -26,6 +26,16 @@ pub struct HostInfo {
     pub name: String,
 }
 
+/// A failed exchange leaves the stream unusable. Callers must not replay input.
+#[derive(Debug)]
+pub struct ConnectionLost;
+
+impl std::fmt::Display for ConnectionLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("lost the connection to the host")
+    }
+}
+
 pub struct Screenshot {
     pub width: u32,
     pub height: u32,
@@ -187,7 +197,7 @@ impl Connection {
         };
         match self.call(&request)? {
             Response::Image { width, height, format, pointer } => {
-                let data = read_frame(&mut self.stream, MAX_RESPONSE_FRAME)?;
+                let data = read_frame(&mut self.stream, MAX_RESPONSE_FRAME).context(ConnectionLost)?;
                 Ok(Screenshot { width, height, format, data, pointer })
             }
             other => bail!("unexpected answer: {other:?}"),
@@ -207,9 +217,9 @@ impl Connection {
             Request::HoldKey { duration_ms, .. } => Duration::from_millis(*duration_ms),
             _ => Duration::ZERO,
         };
-        self.stream.sock.set_read_timeout(Some(IO_TIMEOUT + work))?;
-        write_json(&mut self.stream, request).context("lost the connection to the host")?;
-        match read_json(&mut self.stream, MAX_RESPONSE_FRAME).context("lost the connection to the host")? {
+        self.stream.sock.set_read_timeout(Some(IO_TIMEOUT + work)).context(ConnectionLost)?;
+        write_json(&mut self.stream, request).context(ConnectionLost)?;
+        match read_json(&mut self.stream, MAX_RESPONSE_FRAME).context(ConnectionLost)? {
             Response::Error { message } => Err(anyhow!(message)),
             response => Ok(response),
         }

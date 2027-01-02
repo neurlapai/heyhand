@@ -10,6 +10,7 @@ mod devices;
 mod http;
 mod integrations;
 mod login;
+mod notifications;
 mod session;
 use heyhand_core::Level;
 
@@ -139,15 +140,7 @@ fn run() -> Result<()> {
         options,
         Box::new(move |cc| {
             let (ctx, used) = (cc.egui_ctx.clone(), devices.clone());
-            // A request is the user's to answer wherever the window is, also
-            // minimized, when it draws nothing by itself.
-            let asked = ctx.clone();
-            lock(&devices).wake_with(move || {
-                asked.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                asked.send_viewport_cmd(egui::ViewportCommand::Focus);
-                asked.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
-                asked.request_repaint();
-            });
+            lock(&devices).wake_with(notifications::desktop(ctx.clone()));
             // Access runs out whether or not the window is drawn.
             let timed = devices.clone();
             std::thread::spawn(move || loop {
@@ -321,10 +314,10 @@ impl App {
             (_, false) => (FAINT, "Disconnected"),
             (Status::Protected, _) => (AMBER, "Waiting for Windows"),
             (Status::Emergency, _) => (RED, "Emergency stop"),
-            (Status::Private, _) => (CYAN, "Private sign-in"),
+            (Status::Private, _) => (CYAN, "Private control"),
             (Status::LocalActivity, _) => (AMBER, "Local control"),
             (Status::RemotePaused, _) => (AMBER, "Paused remotely"),
-            (Status::Retrying(_), _) => (RED, "Retrying…"),
+            (Status::Retrying(_), _) => (RED, "Reconnecting…"),
             _ if row.paused => (AMBER, "Agent paused"),
             _ if row.asking.is_some() => (AMBER, "Access requested"),
             (Status::Connected { .. }, _) => match &row.ai {
@@ -771,14 +764,20 @@ impl App {
 
     fn status(&self, ui: &mut egui::Ui, row: &Row) {
         let Some(view) = lock(&self.devices).view(row.id) else { return };
-        let gesture = lock(&view).gesture;
+        let (gesture, needs_screen) = {
+            let v = lock(&view);
+            (v.gesture, v.needs_screen)
+        };
         let (color, words) = Self::state(row);
         let connected = row.on && matches!(row.status, Status::Connected { .. });
         let message = match &row.status {
             state if row.on && state.blocked().is_some() => state.blocked().unwrap().to_owned(),
-            Status::Retrying(error) if row.on => format!("{error} · Retrying…"),
+            Status::Retrying(error) if row.on => format!("Reconnecting · {error}"),
             _ if row.paused => "Paused here · You can still watch the screen".into(),
             _ if connected && row.asking.is_some() => "An AI is waiting for your answer".into(),
+            _ if connected && needs_screen && row.ai.is_some() => {
+                "Waiting for the AI to take a fresh screenshot".into()
+            }
             _ if connected => match &row.ai {
                 Some(ai) if gesture.active() => format!("{ai} is controlling {}", row.label),
                 Some(ai) => format!("{ai} · {} · {}", row.level.min(row.status.limit()).label(), row.label),

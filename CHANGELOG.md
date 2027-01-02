@@ -5,12 +5,15 @@
 ### Private sign-in and control
 
 - **Private sign-in.** Type directly in the preview while Heyhand blocks AI input and screenshots. Update both apps to use `request_login`.
+- **Human assistance.** Your AI can ask for help with `request_assistance`. Review the reason, take over the screen and resume when ready.
 - **Access levels.** Choose View only, Mouse only or Full control per computer. The Agent’s limit also applies to the CLI.
 - **Local takeover.** On supported desktops, using your mouse or keyboard pauses remote control until you resume.
 - **Emergency stop.** Press F8 or use the Agent button. Choose F6, F7 or F8 in Settings. On Wayland, focus the Agent first.
 
 ### Setup and everyday use
 
+- **Desktop notifications.** Get an alert when Heyhand is in the background and your AI needs access, sign-in or help, or a computer disconnects.
+- **Reconnection.** Heyhand retries dropped connections and requires a fresh AI screenshot before further input. Interrupted actions are never replayed automatically.
 - **Guided setup.** Connect Codex, Claude Code, Antigravity or Cursor without copying a private URL.
 - **Windows.** Get help with pairing and see when Windows needs local approval or unlocking.
 - **Agent window.** Opening Heyhand Agent again brings the running window forward.
