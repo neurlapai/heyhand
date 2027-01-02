@@ -3,7 +3,7 @@
 use crate::session::lock;
 use eframe::egui;
 use heyhand_core::{client::Connection, pairing::Pairing, Button, ImageFormat, Request};
-use heyhand_ui::{dialog, primary, text, Weight, AMBER, MUTED};
+use heyhand_ui::{dialog, primary, text, Brand, Icon, Weight, ACCENT, ICE, MUTED, RAISED};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
@@ -162,10 +162,11 @@ pub struct LoginDialog {
     email: Zeroizing<String>,
     password: Zeroizing<String>,
     show_password: bool,
+    details: bool,
     preview: Option<egui::TextureHandle>,
 }
 impl LoginDialog {
-    pub fn show(&mut self, ctx: &egui::Context, pending: Option<(String, String, Arc<SignIn>)>) {
+    pub fn show(&mut self, ctx: &egui::Context, brand: &Brand, pending: Option<(String, String, Arc<SignIn>)>) {
         let Some((label, ai, sign)) = pending else {
             if self.active.is_some() {
                 *self = Self::default();
@@ -176,19 +177,28 @@ impl LoginDialog {
             *self = Self { active: Some(sign.clone()), ..Self::default() };
         }
         let phase = lock(&sign.state).phase;
-        let active = matches!(phase, Phase::Active | Phase::Resuming);
-        dialog(ctx, "private-login", if active { 960. } else { 415. }, |ui| {
-            ui.label(text("Private sign-in", Weight::Bold, 21.));
-            ui.label(
-                text(format!("{ai} is waiting · {label} · {}", sign.pairing.address()), Weight::Medium, 14.)
-                    .color(MUTED),
-            );
-            if active {
+        let address = sign.pairing.address();
+        if matches!(phase, Phase::Prompt | Phase::Starting) {
+            dialog(ctx, "private-login-request", 376., |ui| {
+                self.prompt(ui, brand, &sign, &ai, &label, phase);
+            });
+        } else if matches!(phase, Phase::Active | Phase::Resuming) {
+            dialog(ctx, "private-login", 920., |ui| {
+                ui.spacing_mut().item_spacing.y = 10.;
+                ui.horizontal(|ui| {
+                    ui.add(brand.glyph(Icon::Lock, 21., ICE));
+                    ui.label(text("Private sign-in", Weight::Bold, 20.));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(text("AI paused", Weight::SemiBold, 13.).color(ICE)).on_hover_text(&ai);
+                        heyhand_ui::dot(ui, ICE, 3.);
+                        ui.add(egui::Label::new(text(&label, Weight::Medium, 14.).color(MUTED)).truncate())
+                            .on_hover_text(format!("{label} · {address}"));
+                    });
+                });
                 let mut s = lock(&sign.state);
                 if !ui.input(|i| i.focused) {
                     self.show_password = false;
                 }
-                ui.label("AI access is blocked. Verify the site before entering your details.");
                 if let Some(frame) = s.frame.take() {
                     if let Some(texture) = &mut self.preview {
                         texture.set(frame, egui::TextureOptions::LINEAR)
@@ -199,10 +209,14 @@ impl LoginDialog {
                 if let Some(tex) = &self.preview {
                     let size = tex.resolution_vec2();
                     let scale =
-                        (ui.available_width() / size.x).min((ctx.content_rect().height() - 408.).max(118.) / size.y);
+                        (ui.available_width() / size.x).min((ctx.content_rect().height() - 332.).max(118.) / size.y);
                     let response = ui
                         .vertical_centered(|ui| {
-                            ui.add(egui::Image::new((tex.id(), size * scale)).sense(egui::Sense::click()))
+                            ui.add(
+                                egui::Image::new((tex.id(), size * scale))
+                                    .corner_radius(10)
+                                    .sense(egui::Sense::click()),
+                            )
                         })
                         .inner;
                     if !s.busy && response.clicked() {
@@ -218,11 +232,11 @@ impl LoginDialog {
                 let instruction = if s.busy {
                     "Updating the preview…"
                 } else if s.focused {
-                    "Check which field has the cursor, then choose Insert for the matching value."
+                    "Check the cursor, then insert the matching value."
                 } else {
-                    "Click a field in the preview to enable Insert. Repeat for each field."
+                    "Verify the site, then click a field in the preview."
                 };
-                ui.label(text(instruction, Weight::Medium, 14.).color(heyhand_ui::ICE));
+                ui.label(text(instruction, Weight::Medium, 14.).color(MUTED));
                 for (name, value, secret) in
                     [("Email or username", &mut self.email, false), ("Password or code", &mut self.password, true)]
                 {
@@ -232,8 +246,8 @@ impl LoginDialog {
                         let toggle_width = if secret { 58. + gap } else { 0. };
                         let edit = egui::TextEdit::singleline(&mut **value)
                             .password(secret && !self.show_password)
-                            .margin(egui::Margin::symmetric(10, 8))
-                            .desired_width(ui.available_width() - 20. - toggle_width - gap - 74.)
+                            .margin(egui::Margin::symmetric(10, 10))
+                            .desired_width(ui.available_width() - toggle_width - gap - 106.)
                             .show(ui);
                         // A later prompt must not be able to undo back to an earlier secret.
                         let mut state = edit.state;
@@ -249,7 +263,7 @@ impl LoginDialog {
                             }
                         }
                         let valid = !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control);
-                        let insert = egui::Button::new("Insert").min_size(egui::vec2(74., 32.));
+                        let insert = brand.action(Icon::Keyboard, "Insert").gap(7.).min_size(egui::vec2(106., 38.));
                         if ui.add_enabled(s.focused && !s.busy && valid, insert).clicked() {
                             if secret {
                                 self.show_password = false;
@@ -260,35 +274,84 @@ impl LoginDialog {
                         }
                     });
                 }
-                ui.label(text("Submit in the preview. Resume only when sensitive details are off screen. Cancelling stops remote control.",Weight::Medium,13.).color(AMBER));
+                ui.add_space(4.);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!s.busy, primary("Screen is safe · Resume AI")).clicked() {
-                        s.phase = Phase::Resuming;
-                        s.input = Some(Input::Finish);
-                        s.busy = true;
-                    }
-                    if ui.add_enabled(s.phase != Phase::Resuming, egui::Button::new("Cancel and stop")).clicked() {
-                        drop(s);
-                        sign.cancel();
-                    }
+                    ui.label(
+                        text("Submit in the preview. Hide sensitive details before resuming.", Weight::Medium, 13.)
+                            .color(MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let resume = primary("Resume AI").min_size(egui::vec2(148., 42.));
+                        if ui.add_enabled(!s.busy, resume).clicked() {
+                            self.show_password = false;
+                            s.phase = Phase::Resuming;
+                            s.input = Some(Input::Finish);
+                            s.busy = true;
+                        }
+                        let stop = secondary("Cancel and stop").min_size(egui::vec2(154., 42.));
+                        if ui.add_enabled(s.phase != Phase::Resuming, stop).clicked() {
+                            drop(s);
+                            sign.cancel();
+                        }
+                    });
                 });
-            } else {
-                ui.label("You choose the fields on the remote screen. Heyhand blocks remote access during sign-in. Your AI receives only the outcome. Never send passwords or codes in chat.");
-                ui.label(text("Only sign in on a computer and site you trust. Other apps on that computer may see what you enter.",Weight::Medium,13.).color(AMBER));
-                ui.horizontal(|ui| {
-                    if phase == Phase::Prompt && ui.add(primary("Start private sign-in")).clicked() {
-                        sign.start(ctx.clone());
-                    }
-                    if phase == Phase::Starting {
-                        ui.spinner();
-                    }
-                    if ui.button("Cancel").clicked() {
-                        sign.cancel();
-                    }
-                });
+            });
+        }
+    }
+
+    fn prompt(&mut self, ui: &mut egui::Ui, brand: &Brand, sign: &Arc<SignIn>, ai: &str, label: &str, phase: Phase) {
+        let address = sign.pairing.address();
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.;
+            ui.add_space(4.);
+            let (badge, _) = ui.allocate_exact_size(egui::Vec2::splat(50.), egui::Sense::hover());
+            ui.painter().circle_filled(badge.center(), 25., ACCENT);
+            brand.glyph(Icon::Lock, 24., ICE).paint_at(ui, badge.shrink(13.));
+            ui.add_space(2.);
+            ui.label(text("Private sign-in", Weight::Bold, 22.));
+            ui.label(text(format!("{ai} is waiting for you to sign in."), Weight::Medium, 14.).color(MUTED));
+            ui.add_space(4.);
+            let arrow = if self.details { Icon::Down } else { Icon::Next };
+            let target = egui::Button::new((
+                brand.glyph(Icon::Monitor, 17., MUTED),
+                text(label, Weight::SemiBold, 14.),
+                text(&address, Weight::Medium, 13.).color(MUTED),
+                brand.glyph(arrow, 14., MUTED),
+            ))
+            .gap(9.)
+            .truncate()
+            .frame_when_inactive(false)
+            .corner_radius(12);
+            if ui
+                .add_sized([ui.available_width(), 36.], target)
+                .on_hover_text(format!("{label} · {address}\nConnection and privacy details"))
+                .clicked()
+            {
+                self.details = !self.details;
+            }
+            if self.details {
+                let note = "Heyhand blocks AI input and screenshots during sign-in. \
+                    Only use a trusted computer and site. Other apps there may see what you enter.";
+                ui.label(text(note, Weight::Medium, 13.).color(MUTED));
+            }
+        });
+        ui.add_space(6.);
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
+            if ui.add_sized([width, 44.], secondary("Cancel")).clicked() {
+                sign.cancel();
+            }
+            if phase == Phase::Starting {
+                ui.add_enabled(false, primary("Connecting…").min_size(egui::vec2(width, 44.)));
+            } else if ui.add_sized([width, 44.], primary("Start sign-in")).clicked() {
+                sign.start(ui.ctx().clone());
             }
         });
     }
+}
+
+fn secondary(label: &str) -> egui::Button<'static> {
+    egui::Button::new(text(label, Weight::SemiBold, 14.)).corner_radius(22).fill(RAISED)
 }
 
 #[cfg(test)]
@@ -313,46 +376,54 @@ mod tests {
         assert!(!sign.pending());
     }
 
-    #[test]
-    fn email_is_visible_and_password_visibility_is_local_and_temporary() {
-        let ctx = egui::Context::default();
-        let _brand = heyhand_ui::Brand::install(&ctx, heyhand_ui::Product::App);
-        let sign = prompt();
-        {
-            let mut state = lock(&sign.state);
-            state.phase = Phase::Active;
-            state.frame = Some(egui::ColorImage::filled([600, 300], egui::Color32::BLACK));
+    struct Preview {
+        ctx: egui::Context,
+        brand: Brand,
+        sign: Arc<SignIn>,
+        dialog: LoginDialog,
+    }
+
+    impl Preview {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            let brand = Brand::install(&ctx, heyhand_ui::Product::App);
+            let mut view = Self { ctx, brand, sign: prompt(), dialog: LoginDialog::default() };
+            for _ in 0..4 {
+                view.labels();
+            }
+            view
         }
-        let mut dialog = LoginDialog {
-            active: Some(sign.clone()),
-            email: Zeroizing::new("dummy-name".into()),
-            password: Zeroizing::new("dummy-password".into()),
-            ..Default::default()
-        };
-        let frame = |dialog: &mut LoginDialog, events, focused| {
+        fn labels(&mut self) -> std::collections::HashMap<String, Pos2> {
+            self.frame(vec![], true)
+        }
+        fn frame(&mut self, events: Vec<egui::Event>, focused: bool) -> std::collections::HashMap<String, Pos2> {
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(820., 640.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(820., 520.))),
                 events,
                 focused,
                 ..Default::default()
             };
-            let mut output =
-                ctx.run_ui(input, |ui| dialog.show(ui.ctx(), Some(("Lab".into(), "Codex".into(), sign.clone()))));
+            let mut output = self.ctx.run_ui(input, |ui| {
+                self.dialog.show(
+                    ui.ctx(),
+                    &self.brand,
+                    Some(("Practice desktop".into(), "Codex".into(), self.sign.clone())),
+                )
+            });
             output.textures_delta.clear();
+            assert!(!output.platform_output.commands.iter().any(|cmd| matches!(cmd, OutputCommand::CopyText(_))));
             let mut labels = std::collections::HashMap::new();
             for shape in output.shapes {
                 if let egui::Shape::Text(t) = shape.shape {
                     labels.insert(t.galley.text().to_owned(), t.visual_bounding_rect().center());
                 }
             }
-            assert!(!output.platform_output.commands.iter().any(|cmd| matches!(cmd, OutputCommand::CopyText(_))));
             labels
-        };
-        let click = |dialog: &mut LoginDialog, label: &str| {
-            let pos = frame(dialog, vec![], true)[label];
+        }
+        fn click(&mut self, target: &str) {
+            let pos = self.labels()[target];
             for pressed in [true, false] {
-                frame(
-                    dialog,
+                self.frame(
                     vec![
                         egui::Event::PointerMoved(pos),
                         egui::Event::PointerButton {
@@ -365,27 +436,52 @@ mod tests {
                     true,
                 );
             }
-        };
-        for _ in 0..4 {
-            frame(&mut dialog, vec![], true);
         }
-        let labels = frame(&mut dialog, vec![], true);
+    }
+
+    #[test]
+    fn prompt_shows_the_target_and_keeps_details_optional() {
+        let mut view = Preview::new();
+        let labels = view.labels();
+        assert!(!labels.keys().any(|s| s.contains("screenshots")));
+        assert!(labels["Cancel"].x < labels["Start sign-in"].x);
+        view.click("Practice desktop");
+        assert!(view.labels().keys().any(|s| s.contains("screenshots")));
+        assert!(view.sign.pending());
+        view.click("Cancel");
+        assert!(!view.sign.pending());
+    }
+
+    #[test]
+    fn email_is_visible_and_password_visibility_is_local_and_temporary() {
+        let mut view = Preview::new();
+        {
+            let mut state = lock(&view.sign.state);
+            state.phase = Phase::Active;
+            state.frame = Some(egui::ColorImage::filled([600, 300], egui::Color32::BLACK));
+        }
+        view.dialog.email = Zeroizing::new("dummy-name".into());
+        view.dialog.password = Zeroizing::new("dummy-password".into());
+        for _ in 0..4 {
+            view.labels();
+        }
+        let labels = view.labels();
         assert!(labels.contains_key("dummy-name"));
         assert!(labels.keys().any(|s| s.contains("•••")));
         assert!(!labels.contains_key("dummy-password"));
-        click(&mut dialog, "Show");
-        assert!(frame(&mut dialog, vec![], true).contains_key("dummy-password"));
-        click(&mut dialog, "Hide");
-        assert!(!frame(&mut dialog, vec![], true).contains_key("dummy-password"));
-        click(&mut dialog, "Show");
-        assert!(!frame(&mut dialog, vec![], false).contains_key("dummy-password"));
-        lock(&sign.state).focused = true;
-        click(&mut dialog, "Show");
-        click(&mut dialog, "Insert");
-        assert!(matches!(lock(&sign.state).input, Some(Input::Insert(_))));
-        assert!(dialog.password.is_empty() && !dialog.show_password);
-        sign.cancel();
-        dialog.show(&ctx, None);
-        assert!(dialog.email.is_empty() && dialog.password.is_empty() && dialog.preview.is_none());
+        view.click("Show");
+        assert!(view.labels().contains_key("dummy-password"));
+        view.click("Hide");
+        assert!(!view.labels().contains_key("dummy-password"));
+        view.click("Show");
+        assert!(!view.frame(vec![], false).contains_key("dummy-password"));
+        lock(&view.sign.state).focused = true;
+        view.click("Show");
+        view.click("Insert");
+        assert!(matches!(lock(&view.sign.state).input, Some(Input::Insert(_))));
+        assert!(view.dialog.password.is_empty() && !view.dialog.show_password);
+        view.sign.cancel();
+        view.dialog.show(&view.ctx, &view.brand, None);
+        assert!(view.dialog.email.is_empty() && view.dialog.password.is_empty() && view.dialog.preview.is_none());
     }
 }

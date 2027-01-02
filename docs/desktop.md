@@ -180,13 +180,13 @@ Use version 0.1.2 or later on both computers. For example, ask your AI
 “Use Heyhand to open my dashboard. If it asks me to sign in, call
 `request_login` and wait.” The tool takes only a computer name.
 
-1. Check the computer in Heyhand, then choose **Start private sign-in**.
+1. Check the computer in Heyhand, then choose **Start sign-in**.
    Wait for the private preview. The Agent blocks other Heyhand connections
    from taking screenshots or interacting with the desktop.
 2. Verify the site and click the username field in the preview. Check focus,
    enter the value in Heyhand and choose **Insert**. Repeat for the password
    or one-time code. Submit by clicking the site’s button in the preview.
-3. Hide sensitive details before choosing **Screen is safe · Resume AI**.
+3. Hide sensitive details before choosing **Resume AI**.
    The AI receives a status message and can take new screenshots after you
    resume. **Cancel and stop**, loss of the private connection or ten minutes
    in private mode stops control. Check the screen locally before resuming.

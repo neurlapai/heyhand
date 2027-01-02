@@ -996,7 +996,7 @@ impl App {
         if pending.is_none() {
             self.request_dialog(ui.ctx());
         }
-        self.login.show(ui.ctx(), pending);
+        self.login.show(ui.ctx(), &self.brand, pending);
     }
 }
 
