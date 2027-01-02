@@ -161,6 +161,7 @@ pub struct LoginDialog {
     active: Option<Arc<SignIn>>,
     email: Zeroizing<String>,
     password: Zeroizing<String>,
+    show_password: bool,
     preview: Option<egui::TextureHandle>,
 }
 impl LoginDialog {
@@ -184,7 +185,10 @@ impl LoginDialog {
             );
             if active {
                 let mut s = lock(&sign.state);
-                ui.label("AI access is blocked. Verify the site and click a field in the live preview. Check focus before inserting.");
+                if !ui.input(|i| i.focused) {
+                    self.show_password = false;
+                }
+                ui.label("AI access is blocked. Verify the site before entering your details.");
                 if let Some(frame) = s.frame.take() {
                     if let Some(texture) = &mut self.preview {
                         texture.set(frame, egui::TextureOptions::LINEAR)
@@ -195,8 +199,12 @@ impl LoginDialog {
                 if let Some(tex) = &self.preview {
                     let size = tex.resolution_vec2();
                     let scale =
-                        (ui.available_width() / size.x).min((ctx.content_rect().height() - 344.).max(135.) / size.y);
-                    let response = ui.add(egui::Image::new((tex.id(), size * scale)).sense(egui::Sense::click()));
+                        (ui.available_width() / size.x).min((ctx.content_rect().height() - 408.).max(118.) / size.y);
+                    let response = ui
+                        .vertical_centered(|ui| {
+                            ui.add(egui::Image::new((tex.id(), size * scale)).sense(egui::Sense::click()))
+                        })
+                        .inner;
                     if !s.busy && response.clicked() {
                         if let Some(point) = response.interact_pointer_pos() {
                             let uv = (point - response.rect.min) / response.rect.size();
@@ -207,20 +215,45 @@ impl LoginDialog {
                         }
                     }
                 }
-                for (name, value) in [("Email or username", &mut self.email), ("Password or code", &mut self.password)]
+                let instruction = if s.busy {
+                    "Updating the preview…"
+                } else if s.focused {
+                    "Check which field has the cursor, then choose Insert for the matching value."
+                } else {
+                    "Click a field in the preview to enable Insert. Repeat for each field."
+                };
+                ui.label(text(instruction, Weight::Medium, 14.).color(heyhand_ui::ICE));
+                for (name, value, secret) in
+                    [("Email or username", &mut self.email, false), ("Password or code", &mut self.password, true)]
                 {
                     ui.horizontal(|ui| {
                         ui.add_sized([148., 24.], egui::Label::new(name));
+                        let gap = ui.spacing().item_spacing.x;
+                        let toggle_width = if secret { 58. + gap } else { 0. };
                         let edit = egui::TextEdit::singleline(&mut **value)
-                            .password(true)
-                            .desired_width(ui.available_width() - 90.)
+                            .password(secret && !self.show_password)
+                            .margin(egui::Margin::symmetric(10, 8))
+                            .desired_width(ui.available_width() - 20. - toggle_width - gap - 74.)
                             .show(ui);
                         // A later prompt must not be able to undo back to an earlier secret.
                         let mut state = edit.state;
                         state.clear_undoer();
                         state.store(ui.ctx(), edit.response.id);
+                        if secret {
+                            let label = if self.show_password { "Hide" } else { "Show" };
+                            let toggle = egui::Button::new(text(label, Weight::SemiBold, 14.).color(heyhand_ui::ICE))
+                                .frame_when_inactive(false);
+                            if ui.add_sized([58., 32.], toggle).clicked() {
+                                self.show_password = !self.show_password;
+                                edit.response.request_focus();
+                            }
+                        }
                         let valid = !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control);
-                        if ui.add_enabled(s.focused && !s.busy && valid, egui::Button::new("Insert")).clicked() {
+                        let insert = egui::Button::new("Insert").min_size(egui::vec2(74., 32.));
+                        if ui.add_enabled(s.focused && !s.busy && valid, insert).clicked() {
+                            if secret {
+                                self.show_password = false;
+                            }
                             s.input = Some(Input::Insert(std::mem::take(value)));
                             s.busy = true;
                             s.focused = false;
@@ -281,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn private_form_masks_both_values_and_discards_them_on_close() {
+    fn email_is_visible_and_password_visibility_is_local_and_temporary() {
         let ctx = egui::Context::default();
         let _brand = heyhand_ui::Brand::install(&ctx, heyhand_ui::Product::App);
         let sign = prompt();
@@ -296,23 +329,61 @@ mod tests {
             password: Zeroizing::new("dummy-password".into()),
             ..Default::default()
         };
-        let mut masked = false;
-        for _ in 0..5 {
-            let input =
-                RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(820., 520.))), ..Default::default() };
+        let frame = |dialog: &mut LoginDialog, events, focused| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(820., 640.))),
+                events,
+                focused,
+                ..Default::default()
+            };
             let mut output =
                 ctx.run_ui(input, |ui| dialog.show(ui.ctx(), Some(("Lab".into(), "Codex".into(), sign.clone()))));
             output.textures_delta.clear();
+            let mut labels = std::collections::HashMap::new();
             for shape in output.shapes {
                 if let egui::Shape::Text(t) = shape.shape {
-                    let label = t.galley.text();
-                    assert!(!label.contains("dummy"));
-                    masked |= label.contains("•••");
+                    labels.insert(t.galley.text().to_owned(), t.visual_bounding_rect().center());
                 }
             }
             assert!(!output.platform_output.commands.iter().any(|cmd| matches!(cmd, OutputCommand::CopyText(_))));
+            labels
+        };
+        let click = |dialog: &mut LoginDialog, label: &str| {
+            let pos = frame(dialog, vec![], true)[label];
+            for pressed in [true, false] {
+                frame(
+                    dialog,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: egui::PointerButton::Primary,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    true,
+                );
+            }
+        };
+        for _ in 0..4 {
+            frame(&mut dialog, vec![], true);
         }
-        assert!(masked);
+        let labels = frame(&mut dialog, vec![], true);
+        assert!(labels.contains_key("dummy-name"));
+        assert!(labels.keys().any(|s| s.contains("•••")));
+        assert!(!labels.contains_key("dummy-password"));
+        click(&mut dialog, "Show");
+        assert!(frame(&mut dialog, vec![], true).contains_key("dummy-password"));
+        click(&mut dialog, "Hide");
+        assert!(!frame(&mut dialog, vec![], true).contains_key("dummy-password"));
+        click(&mut dialog, "Show");
+        assert!(!frame(&mut dialog, vec![], false).contains_key("dummy-password"));
+        lock(&sign.state).focused = true;
+        click(&mut dialog, "Show");
+        click(&mut dialog, "Insert");
+        assert!(matches!(lock(&sign.state).input, Some(Input::Insert(_))));
+        assert!(dialog.password.is_empty() && !dialog.show_password);
         sign.cancel();
         dialog.show(&ctx, None);
         assert!(dialog.email.is_empty() && dialog.password.is_empty() && dialog.preview.is_none());
