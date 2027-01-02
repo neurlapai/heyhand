@@ -43,10 +43,16 @@ including the @. Do not post private authorization documents.
 
 ## Maintainers
 
-The [workflow](.github/workflows/cla.yml) uses the trusted default branch
-and posts **Heyhand CLA** on the PR head commit. Require that status on
-`dev` in GitHub branch protection or a ruleset when available. A failed
-status alone does not prevent merging. After changing the agreement,
+The [verifier](.github/workflows/cla.yml) posts **Heyhand CLA** on the PR
+head commit. For branches in this repository it checks out the PR’s base
+revision. For forks and Dependabot, GitHub signals a default-branch check
+when it requests the [read-only CLA tests](.github/workflows/cla-tests.yml).
+The verifier matches the source repository, branch and commit against open
+PRs into `dev`. It ignores test output and artifacts. Comment events also
+run the verifier from the default branch.
+
+Require that status on `dev` in GitHub branch protection or a ruleset when
+available. A failed status alone does not prevent merging. After changing the agreement,
 bump the version in the document and both statements and recheck open PRs.
 
 - The company exemption covers only `@ralmalki` (by account ID) when
