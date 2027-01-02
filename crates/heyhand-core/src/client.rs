@@ -20,8 +20,20 @@ pub struct HostInfo {
     pub width: u32,
     pub height: u32,
     pub backend: String,
+    pub controls: bool,
+    pub level: crate::Level,
     /// What the remote computer calls itself, if its agent says.
     pub name: String,
+}
+
+/// A failed exchange leaves the stream unusable. Callers must not replay input.
+#[derive(Debug)]
+pub struct ConnectionLost;
+
+impl std::fmt::Display for ConnectionLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("lost the connection to the host")
+    }
 }
 
 pub struct Screenshot {
@@ -111,6 +123,10 @@ impl Connection {
     /// Connects on behalf of `controller`, which the agent shows to the
     /// person at the remote computer for as long as the connection is open.
     pub fn connect_as(pairing: &Pairing, controller: Option<&str>) -> Result<Self> {
+        Self::connect_with(pairing, controller, crate::Level::Full)
+    }
+
+    pub fn connect_with(pairing: &Pairing, controller: Option<&str>, level: crate::Level) -> Result<Self> {
         let tcp = dial(&pairing.host, pairing.port)?;
 
         let config = crate::tls::client_config(pairing.fingerprint)?;
@@ -121,14 +137,15 @@ impl Connection {
             version: PROTOCOL_VERSION,
             token: pairing.token.clone(),
             controller: controller.map(str::to_owned),
+            level,
         };
         write_json(&mut stream, &hello).context("TLS handshake with the host failed")?;
         let info = match read_json(&mut stream, MAX_RESPONSE_FRAME)? {
-            Response::Hello { version, width, height, backend, name } => {
+            Response::Hello { version, width, height, backend, name, controls, level: ceiling } => {
                 if version != PROTOCOL_VERSION {
                     bail!("the host speaks protocol {version}, this client {PROTOCOL_VERSION}");
                 }
-                HostInfo { width, height, backend, name }
+                HostInfo { width, height, backend, name, controls, level: level.min(ceiling) }
             }
             Response::Error { message } => bail!("the host refused the connection: {message}"),
             other => bail!("unexpected answer to hello: {other:?}"),
@@ -145,6 +162,13 @@ impl Connection {
         match self.call(request)? {
             Response::Ok => Ok(()),
             other => bail!("unexpected answer: {other:?}"),
+        }
+    }
+
+    pub fn system_info(&mut self) -> Result<serde_json::Value> {
+        match self.call(&Request::SystemInfo)? {
+            Response::SystemInfo { details } => Ok(details),
+            _ => bail!("unexpected system info response"),
         }
     }
 
@@ -173,7 +197,7 @@ impl Connection {
         };
         match self.call(&request)? {
             Response::Image { width, height, format, pointer } => {
-                let data = read_frame(&mut self.stream, MAX_RESPONSE_FRAME)?;
+                let data = read_frame(&mut self.stream, MAX_RESPONSE_FRAME).context(ConnectionLost)?;
                 Ok(Screenshot { width, height, format, data, pointer })
             }
             other => bail!("unexpected answer: {other:?}"),
@@ -181,15 +205,21 @@ impl Connection {
     }
 
     fn call(&mut self, request: &Request) -> Result<Response> {
+        if !self.info.level.allows(request) {
+            bail!("{} access does not allow this action", self.info.level.label());
+        }
+        if matches!(request, Request::PrivateLogin { .. } | Request::SystemInfo) && !self.info.controls {
+            bail!("Update Heyhand Agent to use this feature");
+        }
         // Typing and holding a key take as long as the text or the hold.
         let work = match request {
             Request::Type { text } => TYPING_ALLOWANCE * text.chars().count() as u32,
             Request::HoldKey { duration_ms, .. } => Duration::from_millis(*duration_ms),
             _ => Duration::ZERO,
         };
-        self.stream.sock.set_read_timeout(Some(IO_TIMEOUT + work))?;
-        write_json(&mut self.stream, request).context("lost the connection to the host")?;
-        match read_json(&mut self.stream, MAX_RESPONSE_FRAME).context("lost the connection to the host")? {
+        self.stream.sock.set_read_timeout(Some(IO_TIMEOUT + work)).context(ConnectionLost)?;
+        write_json(&mut self.stream, request).context(ConnectionLost)?;
+        match read_json(&mut self.stream, MAX_RESPONSE_FRAME).context(ConnectionLost)? {
             Response::Error { message } => Err(anyhow!(message)),
             response => Ok(response),
         }

@@ -1,7 +1,7 @@
 //! The computer tools, as the model calls them, on top of a host connection.
 //!
-//! The model works in screenshot pixels. Screenshots are scaled down to a
-//! fixed size for the whole session, and every point is converted between
+//! The model works in screenshot pixels. Screenshots are scaled down to the
+//! requested size, and every point is converted between
 //! that size and the remote display here.
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -15,7 +15,8 @@ use std::time::Duration;
 const MAX_SECONDS: f64 = 60.0;
 
 /// Every tool, in the order they are listed to a client.
-pub const MEMBERS: [&str; 17] = [
+pub const MEMBERS: [&str; 18] = [
+    "get_system_info",
     "screenshot",
     "zoom",
     "left_click",
@@ -43,7 +44,7 @@ pub enum Output {
 pub struct Computer {
     conn: Connection,
     display: (u32, u32),
-    /// The size of every full screenshot, and so the space of every point.
+    /// Coordinates use the size of the most recent full screenshot.
     shot: (u32, u32),
     max_edge: u32,
 }
@@ -56,7 +57,16 @@ impl Computer {
 
     /// Connects on behalf of `controller`, which the agent shows at the remote computer.
     pub fn connect_as(pairing: &Pairing, max_edge: u32, controller: Option<&str>) -> Result<Self> {
-        let conn = Connection::connect_as(pairing, controller)?;
+        Self::connect_with(pairing, max_edge, controller, heyhand_core::Level::Full)
+    }
+
+    pub fn connect_with(
+        pairing: &Pairing,
+        max_edge: u32,
+        controller: Option<&str>,
+        level: heyhand_core::Level,
+    ) -> Result<Self> {
+        let conn = Connection::connect_with(pairing, controller, level)?;
         let display = (conn.info().width, conn.info().height);
         let shot = fit(display.0, display.1, max_edge, max_edge);
         Ok(Self { conn, display, shot, max_edge })
@@ -78,10 +88,10 @@ impl Computer {
     pub fn execute(&mut self, member: &str, input: &Value) -> Result<Output> {
         let done = |text: &str| Ok(Output::Text(text.to_owned()));
         match member {
+            "get_system_info" => Ok(Output::Text(self.conn.system_info()?.to_string())),
             "screenshot" => {
-                // The host fits the display into the same square, so it arrives at `self.shot`.
-                let shot =
-                    self.conn.screenshot(None, Some((self.max_edge, self.max_edge)), true, ImageFormat::Png, true)?;
+                let edge = screenshot_edge(input, self.max_edge)?;
+                let shot = self.conn.screenshot(None, Some((edge, edge)), true, ImageFormat::Png, true)?;
                 self.shot = (shot.width, shot.height);
                 Ok(Output::Png(shot.data))
             }
@@ -227,6 +237,16 @@ fn ints<const N: usize>(input: &Value, field: &str) -> Result<Option<[i32; N]>> 
     Ok(Some(out))
 }
 
+fn screenshot_edge(input: &Value, default: u32) -> Result<u32> {
+    match input.get("max_edge") {
+        None => Ok(default),
+        Some(value) => match value.as_u64() {
+            Some(size @ 640..=2048) => Ok(size as u32),
+            _ => bail!("max_edge must be an integer between 640 and 2048"),
+        },
+    }
+}
+
 fn seconds(input: &Value) -> Result<Duration> {
     let secs =
         input.get("duration").and_then(Value::as_f64).ok_or_else(|| anyhow!("duration, in seconds, is required"))?;
@@ -240,6 +260,17 @@ fn seconds(input: &Value) -> Result<Duration> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bounds_screenshot_size() {
+        assert_eq!(screenshot_edge(&serde_json::json!({}), 1366).unwrap(), 1366);
+        for size in [640, 960, 1920, 2048] {
+            assert_eq!(screenshot_edge(&serde_json::json!({"max_edge":size}), 1366).unwrap(), size);
+        }
+        for size in [-1, 639, 2049] {
+            assert!(screenshot_edge(&serde_json::json!({"max_edge":size}), 1366).is_err());
+        }
+    }
 
     #[test]
     fn reads_integer_arrays() {

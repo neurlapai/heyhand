@@ -1,31 +1,84 @@
 name: Contributor agreement
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [dev]
     types: [opened, reopened, synchronize, edited, ready_for_review]
+  # Fork PRs have read-only tokens. Use only GitHub's run metadata as a
+  # signal, never the test result, artifacts, caches or checkout from the PR.
+  workflow_run:
+    workflows: [CLA tests]
+    types: [requested]
   issue_comment:
     types: [created, edited, deleted]
 
-permissions:
-  contents: read
-  pull-requests: read
-  statuses: write
+permissions: {}
 
 jobs:
+  resolve:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.id == github.event.repository.id &&
+       github.actor != 'dependabot[bot]') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       (github.event.workflow_run.head_repository.id != github.event.repository.id ||
+        github.event.workflow_run.actor.login == 'dependabot[bot]')) ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+       github.event.issue.state == 'open')
+    permissions:
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      number: ${{ steps.pr.outputs.number }}
+    steps:
+      - id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          HEAD_ID: ${{ github.event.workflow_run.head_repository.id }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            # GitHub can omit pull_requests on fork runs. Ignore stale runs
+            # and require an exact match, even if two forks share a SHA.
+            NUMBER=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls?state=open&base=dev&per_page=100" |
+              jq -r '[.[][] | select((.head.repo.id | tostring) == env.HEAD_ID and
+                                    .head.ref == env.HEAD_BRANCH and .head.sha == env.HEAD_SHA) | .number]
+                     | if length > 1 then error("Ambiguous PR") else .[0] // empty end')
+            if [[ -z "$NUMBER" ]]; then
+              echo "No matching open PR at this revision."
+              exit 0
+            fi
+          fi
+          case "$NUMBER" in
+            ''|0*|*[!0-9]*) exit 1 ;;
+          esac
+          echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
+
   verify:
-    if: github.event_name == 'pull_request_target' || (github.event.issue.pull_request && github.event.issue.state == 'open')
+    needs: resolve
+    if: needs.resolve.outputs.number != ''
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: cla-${{ github.event.pull_request.number || github.event.issue.number }}
+      group: cla-${{ needs.resolve.outputs.number }}
       cancel-in-progress: false
+    env:
+      # A pull_request workflow's own SHA is the proposed merge. Use its
+      # trusted base instead. The other events run on the default branch.
+      POLICY_SHA: ${{ github.event.pull_request.base.sha || github.workflow_sha }}
     steps:
-      # Only the trusted workflow revision may supply code or agreement text.
-      # Never check out, build or execute the contributor's branch here.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.workflow_sha }}
+          ref: ${{ env.POLICY_SHA }}
           persist-credentials: false
           sparse-checkout: .github/cla
       - name: Verify acceptance on the current PR head
@@ -33,5 +86,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CLA_ORGANIZATIONS: ${{ vars.CLA_ORGANIZATIONS }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
-          POLICY_SHA: ${{ github.workflow_sha }}
+          PR_NUMBER: ${{ needs.resolve.outputs.number }}

@@ -33,6 +33,11 @@ type Pressed = Box<dyn Fn() + Send + Sync>;
 #[derive(Default)]
 pub(crate) struct State {
     controlled: AtomicBool,
+    server: std::sync::OnceLock<std::sync::Weak<heyhand_host::Server>>,
+    stop_key: AtomicU8,
+    observing: AtomicBool,
+    on_interrupt: Mutex<Option<Pressed>>,
+    interrupted: AtomicBool,
     paused: AtomicBool,
     /// The computers in control, as the message names them.
     who: Mutex<String>,
@@ -125,10 +130,49 @@ impl Pointing {
 #[derive(Clone, Default)]
 pub struct Overlay(Arc<State>);
 
+impl State {
+    /// No keys or text are recorded. A native observer reports only physical
+    /// activity and whether it matched the configured stop key.
+    fn local_input(&self, stop: bool) {
+        if !self.controlled.load(Ordering::Acquire) && !stop {
+            return;
+        }
+        if let Some(server) = self.server.get().and_then(|s| s.upgrade()) {
+            if server.interrupt(stop) {
+                self.paused.store(true, Ordering::Release);
+                self.interrupted.store(true, Ordering::Release);
+            }
+        }
+    }
+    fn key(&self) -> u8 {
+        self.stop_key.load(Ordering::Relaxed).clamp(6, 8)
+    }
+}
+
 impl Overlay {
+    pub fn bind(&self, server: &Arc<heyhand_host::Server>, on_interrupt: impl Fn() + Send + Sync + 'static) {
+        let _ = self.0.server.set(Arc::downgrade(server));
+        *self.0.on_interrupt.lock().unwrap() = Some(Box::new(on_interrupt));
+    }
+    pub fn shortcut(&self) -> u8 {
+        self.0.key()
+    }
+    pub fn global(&self) -> bool {
+        self.0.observing.load(Ordering::Acquire)
+    }
+    pub fn set_key(&self, key: u8) {
+        self.0.stop_key.store(key, Ordering::Release);
+    }
+
     /// Starts the indicator, hidden until someone controls this computer.
     pub fn start() -> Self {
         let overlay = Self::default();
+        let key = heyhand_host::default_state_dir()
+            .ok()
+            .and_then(|dir| std::fs::read_to_string(dir.join("stop-key")).ok())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(8);
+        overlay.set_key(key);
         #[cfg(windows)]
         let able = windows::start(overlay.0.clone());
         #[cfg(target_os = "macos")]

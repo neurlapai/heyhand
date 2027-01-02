@@ -261,13 +261,14 @@ impl X11 {
         })
     }
 
-    pub fn hold_combo(&mut self, combo: &str, duration: Duration) -> Result<()> {
+    pub fn hold_combo(&mut self, combo: &str, duration: Duration, guard: &crate::control::Guard<'_>) -> Result<()> {
         self.with_combo(combo, |x, keycodes| {
             for kc in keycodes {
                 x.raw_key(*kc, true)?;
             }
-            sleep(duration);
-            keycodes.iter().rev().try_for_each(|kc| x.raw_key(*kc, false))
+            let result = guard.sleep(duration);
+            keycodes.iter().rev().try_for_each(|kc| x.raw_key(*kc, false))?;
+            result
         })
     }
 

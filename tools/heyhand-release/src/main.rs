@@ -47,7 +47,7 @@ enum Command {
         /// The version being released, as 1.2.3.
         #[arg(long)]
         version: String,
-        /// What is new, in a line or two. Shown where the update is offered.
+        /// Plain-text release notes shown where the update is offered.
         #[arg(long, default_value = "")]
         notes: String,
         /// Where the builds will be downloaded from. By default the GitHub release `v<version>`.

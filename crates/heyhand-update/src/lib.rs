@@ -367,6 +367,25 @@ mod tests {
     }
 
     #[test]
+    fn both_apps_receive_the_same_signed_multiline_notes() {
+        let mut release = manifest("0.1.2");
+        let mut app = release.assets[0].clone();
+        app.product = "app".into();
+        release.assets.push(app);
+        release.notes = "Control\n• Private sign-in\n• Emergency stop\n\nSetup\n• Guided setup".into();
+
+        let secret = manifest::new_key().unwrap();
+        let public = manifest::public_key(&secret).unwrap();
+        let bytes = serde_json::to_vec(&release).unwrap();
+        let signature = manifest::sign(&secret, &bytes).unwrap();
+        let verified = Manifest::verified(&public, &bytes, signature.as_bytes()).unwrap();
+        for product in [Product::App, Product::Agent] {
+            let update = newer(product, "0.1.1", &verified).unwrap().unwrap();
+            assert_eq!(update.notes, release.notes);
+        }
+    }
+
+    #[test]
     fn only_a_higher_version_is_an_update() {
         let found = newer(Product::Agent, "0.1.0", &manifest("0.2.0")).unwrap().expect("newer");
         assert_eq!((found.version.as_str(), found.asset.url.as_str()), ("0.2.0", "https://example.com/agent"));

@@ -5,6 +5,7 @@
 // No console window on Windows: everything is said in the app's own window.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod instance;
 mod notice;
 mod overlay;
 mod password;
@@ -261,6 +262,24 @@ fn start(activity: &Arc<Mutex<Activity>>) -> Result<Arc<Server>, String> {
     let (pausing, paused, redraw, back) = (server.clone(), overlay.clone(), activity.clone(), activity.clone());
     let hidden = overlay.clone();
     server.around_plain_captures(move |before| hidden.conceal(before));
+    let (safety, active) = (server.clone(), activity.clone());
+    overlay.bind(&server, move || {
+        let (safety, active) = (safety.clone(), active.clone());
+        std::thread::spawn(move || {
+            safety.release_inputs();
+            let ctx = {
+                let mut a = lock(&active);
+                a.gesture = Gesture::default();
+                a.note("Control interrupted locally".into(), false);
+                a.ctx.clone()
+            };
+            if safety.pause_reason() == Some(heyhand_core::EMERGENCY) {
+                bring_back(ctx.as_ref());
+            } else if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+    });
     overlay.on_press(
         move || {
             let pause = !pausing.paused();
@@ -356,6 +375,15 @@ fn main() {
     if let Some(dir) = &state_dir {
         heyhand_update::settle(dir);
     }
+    let instance = match state_dir.as_deref().map(instance::Instance::claim) {
+        Some(Ok(None)) => return,
+        Some(Ok(Some(instance))) => Some(instance),
+        Some(Err(error)) => {
+            complain(&format!("Cannot open the Agent state folder.\n\n{error}"));
+            return;
+        }
+        None => None,
+    };
     let activity = Arc::new(Mutex::new(Activity::default()));
     let overlay = Overlay::start();
     lock(&activity).overlay = overlay.clone();
@@ -382,6 +410,7 @@ fn main() {
                 heyhand_update::Updater::start(heyhand_update::Product::Agent, &dir, busy, repaint)
             });
             Ok(Box::new(App {
+                _instance: instance.map(|i| i.watch(cc.egui_ctx.clone())),
                 brand: Brand::install(&cc.egui_ctx, Product::Agent),
                 panel: None,
                 name: heyhand_host::computer_name(),
@@ -434,6 +463,7 @@ enum Code {
 }
 
 struct App {
+    _instance: Option<Arc<instance::Instance>>,
     name: String,
     panel: Option<Panel>,
     brand: Brand,
@@ -524,6 +554,14 @@ impl App {
                 "Screen sharing stopped",
                 "Sharing was stopped on this computer, so nobody can see or control it until you share again.",
             ),
+            Ok(server) if server.pause_reason() == Some(heyhand_core::EMERGENCY) => {
+                (RED, "Emergency stop", "Control stopped. Resume here first, then approve a new AI request in Heyhand.")
+            }
+            Ok(server) if server.pause_reason() == Some(heyhand_core::TAKEN_OVER) => (
+                AMBER,
+                "You have control",
+                "Local activity detected. AI input and screenshots are paused until you resume.",
+            ),
             Ok(server) if server.paused() => {
                 (AMBER, "Control paused", "No one can control this computer or pair with it until you resume.")
             }
@@ -536,8 +574,13 @@ impl App {
                     "Turn on Heyhand Agent in Privacy & Security to see your pairing details."
                 },
             ),
-            Ok(_) if who.is_some() => {
-                words = format!("{} can see your screen and use your mouse and keyboard.", who.unwrap_or_default());
+            #[cfg(windows)]
+            Ok(_) if heyhand_host::windows_protected() => (AMBER, "Waiting for Windows", heyhand_core::PROTECTED),
+            Ok(server) if server.private_login() => {
+                (CYAN, "Private control", "A person has taken over the screen. Other Heyhand connections are blocked.")
+            }
+            Ok(server) if who.is_some() => {
+                words = format!("{} · Agent limit: {}", who.unwrap_or_default(), server.limit().label());
                 (GREEN, "Control active", words.as_str())
             }
             Ok(_) if controlled => {
@@ -559,10 +602,26 @@ impl App {
             ui.label(text(title, Weight::Bold, 23.));
         });
         ui.add(egui::Label::new(text(detail, Weight::Medium, 15.).color(MUTED)).wrap());
+        #[cfg(windows)]
+        if !controlled && self.server.is_ok() {
+            ui.label(text("Keep Windows unlocked. If Windows Firewall asks, allow access on your trusted private network. Respond to UAC prompts on this PC.",Weight::Medium,13.).color(MUTED));
+        }
         if self.server.is_ok() {
             permissions(ui, &self.brand, missing);
         }
         if who.is_some() {
+            ui.label(
+                text(
+                    if self.overlay.global() {
+                        format!("F{} to stop · Local input pauses control", self.overlay.shortcut())
+                    } else {
+                        "Global shortcut unavailable · Use Emergency stop here".to_owned()
+                    },
+                    Weight::Medium,
+                    13.,
+                )
+                .color(AMBER),
+            );
             if self.overlay.failed() {
                 ui.add_space(4.0);
                 ui.colored_label(
@@ -723,7 +782,7 @@ impl App {
         let (icon, label) = if copied { (Icon::Check, "Link copied") } else { (Icon::Link, "Copy pairing link") };
         if ui
             .add_sized([width, 46.], self.brand.action(icon, label))
-            .on_hover_text("Anyone with this link can control this computer. Keep it private.")
+            .on_hover_text("Keep this private. Pairing grants access up to this computer’s limit.")
             .clicked()
         {
             ui.ctx().copy_text(server.pairing_url());
@@ -741,10 +800,12 @@ impl App {
                     let (icon, label) =
                         if paused { (Icon::Play, "Resume agent") } else { (Icon::Pause, "Pause agent") };
                     let toggle = ui.add_sized([width * 0.5, 46.], self.brand.action(icon, label)).clicked();
-                    let stop = egui::Button::image_and_text(self.brand.glyph(Icon::Power, 16., MUTED), "Stop control")
+                    let stop = egui::Button::image_and_text(self.brand.glyph(Icon::Power, 16., RED), "Emergency stop")
                         .corner_radius(24);
                     if ui.add_sized([width * 0.5, 46.], stop).clicked() {
-                        self.panel = Some(Panel::Stop);
+                        server.interrupt(true);
+                        self.overlay.set_paused(true);
+                        server.release_inputs();
                     }
                     toggle
                 } else if paused {
@@ -809,6 +870,39 @@ impl App {
             self.brand.dialog_title(ui, title);
             match panel {
                 Panel::Settings => {
+                    if let Ok(server) = &self.server {
+                        let editable = !controlled || server.paused();
+                        ui.label(text("Maximum access on this computer", Weight::SemiBold, 14.));
+                        ui.add_enabled_ui(editable, |ui| {
+                            let mut level = server.limit();
+                            for choice in heyhand_core::Level::ALL {
+                                ui.radio_value(&mut level, choice, choice.label());
+                            }
+                            if level != server.limit() {
+                                if let Err(error) = server.set_limit(level) {
+                                    lock(&self.activity).note(error.to_string(), true);
+                                }
+                            }
+                            ui.label("Emergency stop key");
+                            ui.horizontal(|ui| {
+                                let mut key = self.overlay.shortcut();
+                                for n in 6..=8 {
+                                    ui.radio_value(&mut key, n, format!("F{n}"));
+                                }
+                                if key != self.overlay.shortcut() {
+                                    self.overlay.set_key(key);
+                                    if heyhand_host::default_state_dir().ok().is_none_or(|dir| {
+                                        std::fs::write(dir.join("stop-key"), key.to_string()).is_err()
+                                    }) {
+                                        lock(&self.activity).note("Shortcut changed for this run only".into(), true);
+                                    }
+                                }
+                            });
+                        });
+                        if !editable {
+                            ui.label("Pause control to change access or the shortcut.");
+                        }
+                    }
                     if let Some(server) = self.server.as_ref().ok().filter(|_| show_pairing) {
                         self.password.show(ui, &self.brand, server, controlled);
                         ui.add_space(2.);
@@ -897,6 +991,18 @@ impl App {
             (activity.computers(), activity.controllers(), activity.since, activity.gesture)
         };
         let controlled = !computers.is_empty();
+        if let Ok(server) = &self.server {
+            let key = match self.overlay.shortcut() {
+                6 => egui::Key::F6,
+                7 => egui::Key::F7,
+                _ => egui::Key::F8,
+            };
+            if controlled && ui.input(|i| i.key_pressed(key)) {
+                server.interrupt(true);
+                server.release_inputs();
+            }
+            self.overlay.set_paused(server.paused());
+        }
         if self.unasked {
             if self.started.elapsed() >= SHOWN {
                 self.unasked = false;
@@ -925,7 +1031,7 @@ impl App {
         // Use one permission snapshot for the main view, footer and any open dialog.
         let missing = if self.server.is_ok() { heyhand_host::missing_permissions() } else { Vec::new() };
         let show_pairing = self.server.is_ok() && missing.is_empty();
-        if cfg!(target_os = "macos") && self.server.is_ok() {
+        if cfg!(any(target_os = "macos", windows)) && self.server.is_ok() {
             // Notice a grant or revocation even while the window is idle.
             ui.ctx().request_repaint_after(Duration::from_secs(2));
         }

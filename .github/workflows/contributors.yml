@@ -1,0 +1,85 @@
+name: Approved contributors
+
+on:
+  # Same-repository PRs can publish a status immediately, including the PR
+  # introducing this workflow. Forks never receive a write token here.
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+  workflow_run:
+    workflows: [Test]
+    types: [requested]
+  # Catch conflicted PRs, runs awaiting approval, and changes to the list.
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    if: >-
+      github.repository == 'neurlapai/heyhand' && (
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.id == github.event.repository.id &&
+       github.actor != 'dependabot[bot]') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'pull_request') ||
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev'))
+    permissions:
+      pull-requests: write
+      statuses: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: heyhand-contributors-${{ github.event.pull_request.number || 'sweep' }}
+      cancel-in-progress: false
+    steps:
+      # No checkout, cache, artifacts, PR scripts or contributor-supplied commands.
+      # Read the live queue so coalescing two requests never drops an approval check.
+      - name: Check PR authors against the repository allowlist
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVED: ${{ vars.HEYHAND_APPROVED_CONTRIBUTORS }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          # A missing or malformed policy must never mass-close pull requests.
+          jq -se 'length == 1 and (.[0] | type == "object" and has("22178197") and
+            all(to_entries[]; (.key | test("^[1-9][0-9]*$")) and
+              (.value | type == "string" and length > 0)))' <<< "$APPROVED" >/dev/null ||
+            { echo "::error::Missing or invalid HEYHAND_APPROVED_CONTRIBUTORS"; exit 1; }
+
+          repo="repos/$GITHUB_REPOSITORY"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            numbers="$PR_NUMBER"
+          else
+            numbers=$(gh api --paginate "$repo/pulls?state=open&per_page=100" --jq '.[].number')
+          fi
+          for number in $numbers; do
+            [[ "$number" =~ ^[1-9][0-9]*$ ]]
+            pr=$(gh api "$repo/pulls/$number")
+            [[ $(jq -r .state <<< "$pr") == open ]] || continue
+            id=$(jq -er '.user.id | numbers | tostring' <<< "$pr")
+            sha=$(jq -er '.head.sha | select(test("^[a-f0-9]{40}$"))' <<< "$pr")
+            if jq -e --arg id "$id" 'has($id)' <<< "$APPROVED" >/dev/null; then
+              message="PR author is an approved contributor"
+            else
+              message="Open an issue and request contributor approval before submitting a PR"
+              echo "PR #$number · $message" >> "$GITHUB_STEP_SUMMARY"
+              # Only the trusted default branch can close a PR. A failed status
+              # here would also penalize approved PRs sharing the same commit.
+              if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+                gh api --method PATCH "$repo/pulls/$number" -f state=closed --silent
+              fi
+              continue
+            fi
+            echo "PR #$number · $message" >> "$GITHUB_STEP_SUMMARY"
+            previous=$(gh api "$repo/commits/$sha/status" --jq '.statuses[] | select(.context == "Approved contributor") | .state')
+            if [[ "$previous" != success ]]; then
+              gh api --method POST "$repo/statuses/$sha" -f state=success -f context="Approved contributor" \
+                -f description="$message" -f target_url="$url/actions/runs/$GITHUB_RUN_ID" --silent
+            fi
+          done

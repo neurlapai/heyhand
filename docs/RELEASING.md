@@ -32,10 +32,33 @@ signed ad hoc.
 | `APPLE_TEAM_ID` | Its team, the ten characters in the certificate's name |
 | `APPLE_APP_PASSWORD` | An app-specific password for that account, from account.apple.com |
 
+## Release notes
+
+Write each user-visible change once in [CHANGELOG.md](../CHANGELOG.md).
+Use `## Unreleased` for work in progress. When bumping the workspace version,
+rename that heading to match it exactly, for example `## 0.1.2`. Group
+changes with `###` headings and use one `- ` bullet per change. Indent
+continuations by two spaces. Use bold for feature names and backticks
+for code. Keep bullets short enough to read in the update window.
+
+Preview both formats from the repository root with Python 3.11 or newer.
+
+```sh
+python3 scripts/release_notes.py --out target/release-notes
+```
+
+GitHub shows `github.md` above the automatic pull request and contributor
+notes. Heyhand and Heyhand Agent read the plain text from `app.txt` inside
+the signed manifest. Only the matching version is included. Pull request
+checks and the release workflow reject missing, duplicate or empty entries
+for that version. Editing GitHub’s release description after publication
+does not change the signed notes.
+
 ## Release workflow
 
 1. Increase the workspace version in [Cargo.toml](../Cargo.toml). The
-   workflow refuses a version already published on GitHub.
+   workflow refuses a version already published on GitHub. Finish the
+   [release notes](#release-notes) for this version.
 2. Merge the tested changes into **`prod`**. A push to this branch triggers
    the [Release workflow](../.github/workflows/release.yml).
 3. Verify that the GitHub release tagged `v<version>` contains the platform
@@ -59,17 +82,19 @@ publishing.
 Name desktop builds `heyhand-PRODUCT-OS-ARCH`, using `app` or `agent` as
 the product. Windows builds use `.exe`, Linux builds have no extension and
 macOS bundles use `.zip`. Package each signed macOS bundle with `ditto`.
-For example, for a workspace version of `0.2.0` and a `dist/` folder
-containing the other desktop builds, run the following from the repository root.
+With the other desktop builds in `dist/`, run the following from the
+repository root. Keep installer disk images outside this folder while signing.
 
 ```sh
+version="$(python3 scripts/release_notes.py --out target/release-notes)" || exit 1
 scripts/release-licenses > dist/heyhand-licenses.txt
 ditto -c -k --keepParent "target/macos/Heyhand Agent.app" dist/heyhand-agent-macos-aarch64.zip
-cargo run -p heyhand-release -- manifest --key ~/heyhand-release.key --version 0.2.0 \
-  --notes 'What is new' --out dist dist/heyhand-app-* dist/heyhand-agent-*
+cargo run -p heyhand-release -- manifest --key ~/heyhand-release.key --version "$version" \
+  --notes="$(cat target/release-notes/app.txt)" --out dist dist/heyhand-app-* dist/heyhand-agent-*
 ```
 
-Upload the builds, license file, manifest and signature to the matching GitHub release.
+Use `target/release-notes/github.md` for the GitHub release description.
+Upload the builds, license file, manifest and signature to that release.
 To test the update before publishing, serve those files from a test URL
 and run the apps with `HEYHAND_UPDATE_URL` set to that base URL. Signature
 verification still applies. See [update behavior](desktop.md#updates).

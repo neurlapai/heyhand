@@ -1,12 +1,16 @@
 ## Change
 
-Describe the change and why it helps.
+Describe the change and why it helps. For user-visible changes, add a short
+bullet to the upcoming release in `CHANGELOG.md`.
 
 ## Verification
 
 List the checks you ran and the platforms you tested.
 
 ## Contributions
+
+Link the issue where a maintainer approved your account if this is your
+first contribution. PRs from unapproved accounts close automatically.
 
 List co-authors and any third-party material with its source and license.
 

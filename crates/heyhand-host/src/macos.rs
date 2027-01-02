@@ -312,6 +312,7 @@ impl MacOs {
                 let event = CGEvent::new_scroll_event(source()?, ScrollEventUnit::LINE, 2, wheel1, wheel2, 0)
                     .map_err(|()| anyhow!("macOS refused to make a scroll event"))?;
                 event.set_flags(self.flags);
+                event.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, crate::POSTED_MARK);
                 event.post(CGEventTapLocation::HID);
                 sleep(EVENT_GAP * 3);
             }
@@ -330,6 +331,7 @@ impl MacOs {
             event.set_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT, 1);
         }
         event.set_flags(self.flags);
+        event.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, crate::POSTED_MARK);
         event.post(CGEventTapLocation::HID);
         Ok(())
     }
@@ -393,7 +395,7 @@ impl MacOs {
         pressed
     }
 
-    pub fn hold_combo(&mut self, combo: &str, duration: Duration) -> Result<()> {
+    pub fn hold_combo(&mut self, combo: &str, duration: Duration, guard: &crate::control::Guard<'_>) -> Result<()> {
         let codes = key_codes(combo)?;
         let pressed = self.press(&codes);
         // macOS repeats a held key only for a real keyboard, so repeat it here.
@@ -401,7 +403,9 @@ impl MacOs {
         let mut wait = REPEAT_DELAY;
         let repeated = pressed.and_then(|()| loop {
             let left = end.saturating_duration_since(Instant::now());
-            sleep(wait.min(left));
+            if let Err(err) = guard.sleep(wait.min(left)) {
+                break Err(err);
+            }
             match codes.last() {
                 Some(last) if left > wait && modifier_flag(*last).is_none() => {
                     if let Err(e) = self.post_key(*last, true, None, true) {
