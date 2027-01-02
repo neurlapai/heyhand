@@ -15,7 +15,8 @@ use std::time::Duration;
 const MAX_SECONDS: f64 = 60.0;
 
 /// Every tool, in the order they are listed to a client.
-pub const MEMBERS: [&str; 17] = [
+pub const MEMBERS: [&str; 18] = [
+    "get_system_info",
     "screenshot",
     "zoom",
     "left_click",
@@ -56,7 +57,16 @@ impl Computer {
 
     /// Connects on behalf of `controller`, which the agent shows at the remote computer.
     pub fn connect_as(pairing: &Pairing, max_edge: u32, controller: Option<&str>) -> Result<Self> {
-        let conn = Connection::connect_as(pairing, controller)?;
+        Self::connect_with(pairing, max_edge, controller, heyhand_core::Level::Full)
+    }
+
+    pub fn connect_with(
+        pairing: &Pairing,
+        max_edge: u32,
+        controller: Option<&str>,
+        level: heyhand_core::Level,
+    ) -> Result<Self> {
+        let conn = Connection::connect_with(pairing, controller, level)?;
         let display = (conn.info().width, conn.info().height);
         let shot = fit(display.0, display.1, max_edge, max_edge);
         Ok(Self { conn, display, shot, max_edge })
@@ -78,6 +88,7 @@ impl Computer {
     pub fn execute(&mut self, member: &str, input: &Value) -> Result<Output> {
         let done = |text: &str| Ok(Output::Text(text.to_owned()));
         match member {
+            "get_system_info" => Ok(Output::Text(self.conn.system_info()?.to_string())),
             "screenshot" => {
                 let edge = screenshot_edge(input, self.max_edge)?;
                 let shot = self.conn.screenshot(None, Some((edge, edge)), true, ImageFormat::Png, true)?;

@@ -1,11 +1,12 @@
 //! The link to the remote computer: one connection that carries the AI's
 //! actions and one that streams the mirror, plus the state the window shows.
 
+use crate::login::SignIn;
 use anyhow::{anyhow, Result};
 use heyhand_cli::computer::{Computer, Output};
 use heyhand_core::client::Connection;
 use heyhand_core::pairing::Pairing;
-use heyhand_core::ImageFormat;
+use heyhand_core::{ImageFormat, Level};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,7 +21,7 @@ const MIRROR_INTERVAL: Duration = Duration::from_millis(100);
 const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const LOG_LINES: usize = 500;
 
-#[derive(Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     Disconnected,
     Connecting,
@@ -29,10 +30,45 @@ pub enum Status {
         name: String,
         width: u32,
         height: u32,
+        limit: Level,
+        controls: bool,
     },
     /// The connection failed or dropped; the session keeps trying.
     Retrying(String),
     RemotePaused,
+    LocalActivity,
+    Protected,
+    Emergency,
+    Private,
+}
+
+impl Status {
+    pub fn limit(&self) -> Level {
+        match self {
+            Self::Connected { limit, .. } => *limit,
+            _ => Level::Full,
+        }
+    }
+    pub fn blocked(&self) -> Option<&'static str> {
+        match self {
+            Self::RemotePaused => Some(heyhand_core::CONTROL_PAUSED),
+            Self::LocalActivity => Some(heyhand_core::TAKEN_OVER),
+            Self::Protected => Some(heyhand_core::PROTECTED),
+            Self::Emergency => Some(heyhand_core::EMERGENCY),
+            Self::Private => Some(heyhand_core::PRIVATE),
+            _ => None,
+        }
+    }
+    fn from_error(message: &str) -> Option<Self> {
+        match message {
+            heyhand_core::CONTROL_PAUSED => Some(Self::RemotePaused),
+            heyhand_core::TAKEN_OVER => Some(Self::LocalActivity),
+            heyhand_core::PROTECTED => Some(Self::Protected),
+            heyhand_core::EMERGENCY => Some(Self::Emergency),
+            heyhand_core::PRIVATE => Some(Self::Private),
+            _ => None,
+        }
+    }
 }
 
 pub struct Frame {
@@ -100,7 +136,9 @@ pub struct Session {
     /// The connection the AI's actions use. Made on first use and after a loss.
     computer: Mutex<Option<(u64, Computer)>>,
     /// The AI that was let onto the remote computer, which is told its name.
-    controller: Mutex<Option<String>>,
+    controller: Mutex<Option<(String, Level)>>,
+    pub login: Mutex<Option<Arc<SignIn>>>,
+    pub revoked: AtomicBool,
     stop: Arc<AtomicBool>,
     paused: AtomicBool,
     // A name is only a label. Invalidate queued work even when two clients have the same name.
@@ -117,6 +155,8 @@ impl Session {
             view,
             computer: Mutex::new(None),
             controller: Mutex::new(None),
+            login: Mutex::default(),
+            revoked: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             stop: Arc::new(AtomicBool::new(false)),
@@ -129,6 +169,7 @@ impl Session {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.cancel_login();
         // An in-flight call discards its own connection when it finishes.
         if let Ok(mut slot) = self.computer.try_lock() {
             *slot = None;
@@ -146,9 +187,10 @@ impl Session {
     /// connection its actions use is closed either way: the next one says who
     /// acts, and with nobody the remote computer stops showing that it is
     /// controlled. This does not wait for the network or for a running command.
-    pub fn set_controller(&self, ai: Option<&str>) {
+    pub fn set_controller(&self, ai: Option<&str>, level: Level) {
+        self.cancel_login();
         let mut controller = lock(&self.controller);
-        *controller = ai.map(str::to_owned);
+        *controller = ai.map(|name| (name.to_owned(), level));
         self.generation.fetch_add(1, Ordering::AcqRel);
         drop(controller);
         if let Ok(mut slot) = self.computer.try_lock() {
@@ -166,12 +208,13 @@ impl Session {
     pub fn warm(&self) {
         let mut slot = lock(&self.computer);
         let generation = self.generation();
-        let Some(controller) = lock(&self.controller).clone() else { return };
+        let Some((controller, level)) = lock(&self.controller).clone() else { return };
         if slot.as_ref().is_none_or(|(owner, _)| *owner != generation)
             && self.current(generation)
             && !self.remote_paused()
         {
-            *slot = Computer::connect_as(&self.pairing, AI_EDGE, Some(&controller)).ok().map(|c| (generation, c));
+            *slot =
+                Computer::connect_with(&self.pairing, AI_EDGE, Some(&controller), level).ok().map(|c| (generation, c));
             if !self.current(generation) {
                 *slot = None;
             }
@@ -189,7 +232,45 @@ impl Session {
     }
 
     pub fn remote_paused(&self) -> bool {
-        matches!(lock(&self.view).status, Status::RemotePaused)
+        lock(&self.view).status.blocked().is_some()
+    }
+    pub fn cancel_login(&self) {
+        if let Some(sign) = lock(&self.login).take() {
+            sign.cancel();
+        }
+    }
+    pub fn login_active(&self) -> bool {
+        lock(&self.login).as_ref().is_some_and(|s| s.pending())
+    }
+    pub fn request_login(&self) -> Result<Arc<SignIn>> {
+        let mut slot = lock(&self.login);
+        if let Some(active) = slot.as_ref() {
+            return Ok(active.clone());
+        }
+        if self.paused()
+            || self.stop.load(Ordering::Acquire)
+            || !matches!(lock(&self.view).status, Status::Connected { .. })
+        {
+            return Err(anyhow!("Private sign-in needs a connected, unpaused computer."));
+        }
+        match lock(&self.view).status {
+            Status::Connected { controls: false, .. } => {
+                return Err(anyhow!("Update Heyhand Agent to use private sign-in."))
+            }
+            Status::Connected { limit: Level::Full, .. } => {}
+            _ => return Err(anyhow!("The Agent must allow full control for private sign-in.")),
+        }
+        let sign = Arc::new(SignIn::new(self.pairing.clone()));
+        *slot = Some(sign.clone());
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        (self.repaint)();
+        Ok(sign)
+    }
+    fn emergency(&self) {
+        self.revoked.store(true, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.cancel_login();
+        (self.repaint)();
     }
 
     /// The human can still watch the mirror. Close the input connection on pause
@@ -200,6 +281,7 @@ impl Session {
         }
         self.generation.fetch_add(1, Ordering::AcqRel);
         if paused {
+            self.cancel_login();
             if let Ok(mut slot) = self.computer.try_lock() {
                 *slot = None;
             }
@@ -220,7 +302,10 @@ impl Session {
     }
 
     fn current(&self, generation: u64) -> bool {
-        !self.paused() && !self.stop.load(Ordering::Relaxed) && self.generation() == generation
+        !self.paused()
+            && !self.revoked.load(Ordering::Acquire)
+            && !self.stop.load(Ordering::Relaxed)
+            && self.generation() == generation
     }
 
     /// Runs one of the AI's tool calls and records it for the window.
@@ -229,10 +314,11 @@ impl Session {
         if self.paused() {
             return Err(self.refused(name, input));
         }
-        if self.remote_paused() {
-            return Err(anyhow!(
-                "Control is paused on the remote computer. Wait for the user to resume Heyhand Agent."
-            ));
+        if self.login_active() {
+            return Err(anyhow!(heyhand_core::PRIVATE));
+        }
+        if let Some(reason) = lock(&self.view).status.blocked() {
+            return Err(anyhow!(reason));
         }
         let mut slot = lock(&self.computer);
         if self.stop.load(Ordering::Relaxed) {
@@ -246,7 +332,7 @@ impl Session {
             return Err(anyhow!("Control changed while waiting. Check `list_devices` and take a fresh screenshot."));
         }
         // Only an AI the user let on acts here; what it is called is told to the remote computer.
-        let Some(controller) = lock(&self.controller).clone() else {
+        let Some((controller, level)) = lock(&self.controller).clone() else {
             return Err(anyhow!("no AI has access to this computer: call `request_access` first"));
         };
         let mut reset = false;
@@ -255,7 +341,7 @@ impl Session {
             // reuse a socket that identified itself as a previous controller.
             if slot.as_ref().is_none_or(|(owner, _)| *owner != generation) {
                 *slot = None;
-                *slot = Some((generation, Computer::connect_as(&self.pairing, AI_EDGE, Some(&controller))?));
+                *slot = Some((generation, Computer::connect_with(&self.pairing, AI_EDGE, Some(&controller), level)?));
             }
             let (_, computer) = slot.as_mut().unwrap();
             let size = computer.screenshot_size();
@@ -263,6 +349,9 @@ impl Session {
             reset = discard;
             Ok((output, size))
         })();
+        if result.as_ref().is_err_and(|e: &anyhow::Error| e.to_string() == heyhand_core::EMERGENCY) {
+            self.emergency();
+        }
         // A dead connection would fail every later call too; connect again next time.
         // So would one whose AI lost its access, or was replaced, during the call.
         if reset
@@ -348,7 +437,9 @@ impl Session {
             if self.stop.load(Ordering::Relaxed) {
                 return;
             }
-            lock(&self.view).status = Status::Retrying(error);
+            if error != heyhand_core::EMERGENCY {
+                lock(&self.view).status = Status::Retrying(error);
+            }
             (self.repaint)();
             std::thread::sleep(RETRY_INTERVAL);
         }
@@ -357,7 +448,13 @@ impl Session {
     fn mirror_once(&self) -> Result<()> {
         let mut conn = Connection::connect(&self.pairing)?;
         let (width, height) = (conn.info().width, conn.info().height);
-        let connected = Status::Connected { name: conn.info().name.clone(), width, height };
+        let mut connected = Status::Connected {
+            name: conn.info().name.clone(),
+            width,
+            height,
+            limit: conn.info().level,
+            controls: conn.info().controls,
+        };
         let mut remote_paused = false;
         let mut seq = lock(&self.view).frame.as_ref().map_or(0, |f| f.seq);
         while !self.stop.load(Ordering::Relaxed) {
@@ -365,22 +462,30 @@ impl Session {
             // Without the pointer: the window draws its own where the host says it is.
             let shot = match conn.screenshot(None, Some((MIRROR_EDGE, MIRROR_EDGE)), false, ImageFormat::Jpeg, false) {
                 Ok(shot) => shot,
-                Err(error) if error.to_string() == heyhand_core::CONTROL_PAUSED => {
+                Err(error) if Status::from_error(&error.to_string()).is_some() => {
+                    let state = Status::from_error(&error.to_string()).unwrap();
+                    if state == Status::Emergency {
+                        self.emergency();
+                    }
                     // Reconnecting here would repeatedly dismiss the Agent window
                     // and reset the timer while the owner decides when to resume.
-                    if !remote_paused {
+                    if !remote_paused || lock(&self.view).status != state {
                         let mut view = lock(&self.view);
                         if self.stop.load(Ordering::Relaxed) {
                             return Ok(());
                         }
                         self.generation.fetch_add(1, Ordering::AcqRel);
                         view.remote_paused();
-                        view.log("Control paused on the remote computer".into(), false);
+                        view.status = state.clone();
+                        view.log(error.to_string(), false);
                         drop(view);
                         remote_paused = true;
                         (self.repaint)();
                     }
-                    std::thread::sleep(Duration::from_millis(500));
+                    if state == Status::Emergency {
+                        return Err(error);
+                    }
+                    std::thread::sleep(Duration::from_millis(350));
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -402,6 +507,21 @@ impl Session {
             // A stop that arrived during the capture has already cleared the view.
             if self.stop.load(Ordering::Relaxed) {
                 break;
+            }
+            if remote_paused && matches!(view.status, Status::RemotePaused | Status::LocalActivity) {
+                // A local limit may have changed while the Agent was paused.
+                drop(view);
+                conn = Connection::connect(&self.pairing)?;
+                connected = Status::Connected {
+                    name: conn.info().name.clone(),
+                    width: conn.info().width,
+                    height: conn.info().height,
+                    limit: conn.info().level,
+                    controls: conn.info().controls,
+                };
+                remote_paused = false;
+                lock(&self.view).log("Control resumed on the remote computer".into(), false);
+                continue;
             }
             if view.status != connected {
                 view.status = connected.clone();
@@ -429,13 +549,7 @@ fn point(input: &Value, field: &str, size: (u32, u32)) -> Option<(f32, f32)> {
 /// One line for the activity list, such as `left_click [400, 250]`.
 fn describe(name: &str, input: &Value) -> String {
     let detail = match name {
-        "type" => input.get("text").and_then(Value::as_str).map(|text| {
-            let mut short: String = text.chars().take(60).collect();
-            if text.chars().count() > 60 {
-                short.push('…');
-            }
-            format!("{short:?}")
-        }),
+        "type" => Some("(text hidden)".to_owned()),
         _ if input.as_object().is_some_and(|o| !o.is_empty()) => Some(
             input
                 .as_object()
@@ -462,10 +576,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn blocked_screens_have_distinct_recoverable_messages() {
+        for status in
+            [Status::RemotePaused, Status::LocalActivity, Status::Protected, Status::Private, Status::Emergency]
+        {
+            assert_eq!(Status::from_error(status.blocked().unwrap()), Some(status));
+        }
+        assert!(!describe("type", &json!({"text":"dummy-secret"})).contains("dummy"));
+    }
+
+    #[test]
     fn input_runs_once_even_when_its_screenshot_fails() {
         let pairing = Pairing { host: "127.0.0.1".into(), port: 0, fingerprint: [0; 32], token: String::new() };
         let session = Session::start(pairing, Arc::new(Mutex::new(View::new())), || {});
-        session.set_controller(Some("Codex"));
+        session.set_controller(Some("Codex"), Level::Full);
         let generation = session.generation();
         let mut calls = Vec::new();
         let (output, reset) = session
@@ -512,10 +636,10 @@ mod tests {
     fn a_pause_or_handoff_cancels_a_pending_capture_even_for_the_same_name() {
         let pairing = Pairing { host: "127.0.0.1".into(), port: 0, fingerprint: [0; 32], token: String::new() };
         let session = Session::start(pairing, Arc::new(Mutex::new(View::new())), || {});
-        session.set_controller(Some("Codex"));
+        session.set_controller(Some("Codex"), Level::Full);
         let first = session.generation();
         assert!(session.capture_result(first, || Ok(Output::Png(vec![1]))).is_ok());
-        session.set_controller(Some("Codex"));
+        session.set_controller(Some("Codex"), Level::Full);
         assert!(session.capture_result(first, || panic!("must not capture")).is_err());
         assert!(session.run_tool(first, "key", &json!({"text":"Return"})).is_err());
         let second = session.generation();
@@ -545,9 +669,7 @@ mod tests {
         assert_eq!(describe("screenshot", &json!({})), "screenshot");
         assert_eq!(describe("left_click", &json!({"coordinate": [400, 250]})), "left_click [400,250]");
         assert_eq!(describe("key", &json!({"text": "ctrl+s"})), "key \"ctrl+s\"");
-        assert_eq!(describe("type", &json!({"text": "hi"})), "type \"hi\"");
-        let long = describe("type", &json!({"text": "x".repeat(100)}));
-        assert!(long.ends_with("…\"") && long.chars().count() < 80);
+        assert_eq!(describe("type", &json!({"text": "test"})), "type (text hidden)");
     }
 
     #[test]

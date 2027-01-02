@@ -62,9 +62,13 @@ See [platform requirements](docs/desktop.md#platforms).
 
 ## Stay in control
 
-Heyhand asks for approval by default. **Pause agent** in Heyhand blocks new AI
-actions for your session. Pausing on Heyhand Agent blocks all controllers.
-Choose **End AI access** in the computer menu to [end the session](docs/desktop.md#access-requests).
+Choose **View only**, **Mouse only** or **Full control** per computer.
+Use **Emergency stop** in Heyhand Agent to interrupt control and require
+fresh AI approval. [See access controls and shortcuts](docs/desktop.md#pause-or-stop).
+
+For a login page, tell your AI to call `request_login` and wait. Enter details
+in [Heyhand’s private sign-in dialog](docs/desktop.md#private-sign-in).
+Resume only after sensitive information is off screen.
 
 ## Build from source
 

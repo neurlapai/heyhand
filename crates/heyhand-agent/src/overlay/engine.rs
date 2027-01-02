@@ -516,6 +516,9 @@ impl<B: Backend> Engine<B> {
     pub fn tick(&mut self) -> Duration {
         let state = self.state.clone();
         self.backend.turn();
+        if state.interrupted.swap(false, Ordering::AcqRel) {
+            run_handler(&state.on_interrupt);
+        }
         let paused = state.paused.load(Ordering::Relaxed);
         // The glow and the pointer go while control is paused; the message
         // stays, to say so and to resume. It stays even if the controller

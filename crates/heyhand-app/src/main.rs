@@ -9,7 +9,9 @@ mod connect_ai;
 mod devices;
 mod http;
 mod integrations;
+mod login;
 mod session;
+use heyhand_core::Level;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -176,6 +178,9 @@ fn run() -> Result<()> {
                 shown: None,
                 ring: None,
                 always: false,
+                grant: Level::Full,
+                request_key: None,
+                login: Default::default(),
                 started: Instant::now(),
             }))
         }),
@@ -220,6 +225,9 @@ struct App {
     ring: Option<(f32, f32)>,
     /// Whether the box that stops the asking is ticked in the request on show.
     always: bool,
+    grant: Level,
+    request_key: Option<(u64, String)>,
+    login: login::LoginDialog,
     started: Instant,
 }
 
@@ -311,6 +319,10 @@ impl App {
     fn state(row: &Row) -> (egui::Color32, String) {
         let (color, words) = match (&row.status, row.on) {
             (_, false) => (FAINT, "Disconnected"),
+            (Status::Protected, _) => (AMBER, "Waiting for Windows"),
+            (Status::Emergency, _) => (RED, "Emergency stop"),
+            (Status::Private, _) => (CYAN, "Private sign-in"),
+            (Status::LocalActivity, _) => (AMBER, "Local control"),
             (Status::RemotePaused, _) => (AMBER, "Paused remotely"),
             (Status::Retrying(_), _) => (RED, "Retrying…"),
             _ if row.paused => (AMBER, "Agent paused"),
@@ -332,8 +344,15 @@ impl App {
             rows.iter().find_map(|row| row.asking.as_ref().map(|(ai, reason)| (row, ai, reason)))
         else {
             self.always = false;
+            self.request_key = None;
             return;
         };
+        let Some(key) = &row.request_id else { return };
+        if self.request_key.as_ref() != Some(&(row.id, key.clone())) {
+            self.request_key = Some((row.id, key.clone()));
+            self.always = false;
+            self.grant = row.level;
+        }
         // Only an answer closes it: a press beside it or Escape must not decide for the user.
         dialog(ctx, "access-request", 380., |ui| {
             ui.horizontal(|ui| {
@@ -353,28 +372,32 @@ impl App {
                     },
                 );
             }
-            ui.add(
-                egui::Label::new(
-                    text(
-                        "It will see that computer's screen and use its mouse and keyboard until it is done or you end its access.",
-                        Weight::Medium,
-                        13.,
-                    )
-                    .color(MUTED),
-                )
-                .wrap(),
-            );
+            let limit = row.status.limit();
+            self.grant = self.grant.min(limit);
+            if limit != Level::Full {
+                ui.label(text(format!("Agent limit · {}", limit.label()), Weight::Medium, 13.).color(AMBER));
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.;
+                for (level, label) in [
+                    (Level::View, "View only · screen and system info"),
+                    (Level::Mouse, "Mouse only · view, click and scroll"),
+                    (Level::Full, "Full control · mouse and keyboard"),
+                ] {
+                    ui.add_enabled_ui(level <= limit, |ui| ui.radio_value(&mut self.grant, level, label));
+                }
+            });
             ui.checkbox(&mut self.always, text("Don't ask again for this computer", Weight::Medium, 13.))
                 .on_hover_text("You can turn asking back on in the computer's menu.");
             ui.add_space(4.);
             ui.horizontal(|ui| {
                 let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
                 if ui.add_sized([width, 40.], egui::Button::new("Deny").corner_radius(20)).clicked() {
-                    lock(&self.devices).answer(row.id, false, false);
+                    lock(&self.devices).answer(row.id, false, false, self.grant, key);
                     self.always = false;
                 }
                 if ui.add_sized([width, 40.], heyhand_ui::primary("Allow")).clicked() {
-                    lock(&self.devices).answer(row.id, true, self.always);
+                    lock(&self.devices).answer(row.id, true, self.always, self.grant, key);
                     self.always = false;
                 }
             });
@@ -549,6 +572,10 @@ impl App {
                     .margin(egui::Margin::symmetric(12, 10))
                     .desired_width(f32::INFINITY)
             }
+            egui::CollapsingHeader::new("Connecting to a Windows PC?").show(ui,|ui|{
+                ui.label("Open Heyhand Agent in the signed-in Windows desktop. Allow it on your trusted private network if prompted. Leave it running and use the current eight-digit code.");
+                ui.label("If pairing times out, check Windows Firewall and TCP port 7890 on that PC. Unlock the desktop and answer any Windows prompts there.");
+            });
             caption(ui, "Address");
             let secret = self.address.trim().starts_with("heyhand://");
             let address =
@@ -686,8 +713,8 @@ impl App {
                 if self.brand.tool(ui, icon, hint).clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
                 }
-                if row.on && row.status == Status::RemotePaused {
-                    ui.label(text("Paused remotely", Weight::SemiBold, 13.).color(AMBER));
+                if row.on && row.status.blocked().is_some() {
+                    ui.label(text(Self::state(row).1, Weight::SemiBold, 13.).color(AMBER));
                 } else if row.on {
                     let (icon, label) =
                         if row.paused { (Icon::Play, "Resume agent") } else { (Icon::Pause, "Pause agent") };
@@ -748,13 +775,13 @@ impl App {
         let (color, words) = Self::state(row);
         let connected = row.on && matches!(row.status, Status::Connected { .. });
         let message = match &row.status {
-            Status::RemotePaused if row.on => "Resume control in Heyhand Agent on the remote computer.".into(),
+            state if row.on && state.blocked().is_some() => state.blocked().unwrap().to_owned(),
             Status::Retrying(error) if row.on => format!("{error} · Retrying…"),
             _ if row.paused => "Paused here · You can still watch the screen".into(),
             _ if connected && row.asking.is_some() => "An AI is waiting for your answer".into(),
             _ if connected => match &row.ai {
                 Some(ai) if gesture.active() => format!("{ai} is controlling {}", row.label),
-                Some(ai) => format!("{ai} has access to {}", row.label),
+                Some(ai) => format!("{ai} · {} · {}", row.level.min(row.status.limit()).label(), row.label),
                 None if row.open => format!("Ready · an AI can use {} without asking", row.label),
                 None => format!("Ready · an AI has to ask before it uses {}", row.label),
             },
@@ -789,8 +816,9 @@ impl App {
             self.brand.symbol(ui, 68., egui::Color32::WHITE);
             ui.add_space(14.0);
             if let Some(row) = row {
-                if row.on && row.status == Status::RemotePaused {
-                    ui.label(text("Control paused remotely", Weight::Bold, 20.));
+                if row.on && row.status.blocked().is_some() {
+                    ui.label(text(Self::state(row).1, Weight::Bold, 20.));
+                    ui.label(text(row.status.blocked().unwrap_or_default(), Weight::Medium, 14.).color(MUTED));
                 } else if row.on {
                     ui.label(text("Waiting for the remote screen…", Weight::Bold, 20.0));
                     ui.spinner();
@@ -964,7 +992,11 @@ impl App {
         self.connect_ai.show(ui.ctx(), &self.brand, &self.mcp_url);
         self.add_dialog(ui.ctx());
         self.forget_dialog(ui.ctx());
-        self.request_dialog(ui.ctx());
+        let pending = lock(&self.devices).pending_login();
+        if pending.is_none() {
+            self.request_dialog(ui.ctx());
+        }
+        self.login.show(ui.ctx(), pending);
     }
 }
 

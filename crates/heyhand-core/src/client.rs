@@ -20,6 +20,8 @@ pub struct HostInfo {
     pub width: u32,
     pub height: u32,
     pub backend: String,
+    pub controls: bool,
+    pub level: crate::Level,
     /// What the remote computer calls itself, if its agent says.
     pub name: String,
 }
@@ -111,6 +113,10 @@ impl Connection {
     /// Connects on behalf of `controller`, which the agent shows to the
     /// person at the remote computer for as long as the connection is open.
     pub fn connect_as(pairing: &Pairing, controller: Option<&str>) -> Result<Self> {
+        Self::connect_with(pairing, controller, crate::Level::Full)
+    }
+
+    pub fn connect_with(pairing: &Pairing, controller: Option<&str>, level: crate::Level) -> Result<Self> {
         let tcp = dial(&pairing.host, pairing.port)?;
 
         let config = crate::tls::client_config(pairing.fingerprint)?;
@@ -121,14 +127,15 @@ impl Connection {
             version: PROTOCOL_VERSION,
             token: pairing.token.clone(),
             controller: controller.map(str::to_owned),
+            level,
         };
         write_json(&mut stream, &hello).context("TLS handshake with the host failed")?;
         let info = match read_json(&mut stream, MAX_RESPONSE_FRAME)? {
-            Response::Hello { version, width, height, backend, name } => {
+            Response::Hello { version, width, height, backend, name, controls, level: ceiling } => {
                 if version != PROTOCOL_VERSION {
                     bail!("the host speaks protocol {version}, this client {PROTOCOL_VERSION}");
                 }
-                HostInfo { width, height, backend, name }
+                HostInfo { width, height, backend, name, controls, level: level.min(ceiling) }
             }
             Response::Error { message } => bail!("the host refused the connection: {message}"),
             other => bail!("unexpected answer to hello: {other:?}"),
@@ -145,6 +152,13 @@ impl Connection {
         match self.call(request)? {
             Response::Ok => Ok(()),
             other => bail!("unexpected answer: {other:?}"),
+        }
+    }
+
+    pub fn system_info(&mut self) -> Result<serde_json::Value> {
+        match self.call(&Request::SystemInfo)? {
+            Response::SystemInfo { details } => Ok(details),
+            _ => bail!("unexpected system info response"),
         }
     }
 
@@ -181,6 +195,12 @@ impl Connection {
     }
 
     fn call(&mut self, request: &Request) -> Result<Response> {
+        if !self.info.level.allows(request) {
+            bail!("{} access does not allow this action", self.info.level.label());
+        }
+        if matches!(request, Request::PrivateLogin { .. } | Request::SystemInfo) && !self.info.controls {
+            bail!("Update Heyhand Agent to use this feature");
+        }
         // Typing and holding a key take as long as the text or the hold.
         let work = match request {
             Request::Type { text } => TYPING_ALLOWANCE * text.chars().count() as u32,

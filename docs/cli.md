@@ -121,11 +121,22 @@ If an action succeeds but the image fails, request a screenshot separately.
 Repeating the action could submit a form or type the same text twice.
 Take a fresh screenshot after a pause or reconnect.
 
+At a sign-in prompt, call `request_login` and wait. If the result is pending
+after 45 seconds, repeat the same call. Never request secrets in chat. Stop
+if the user cancels. After the user resumes, inspect a fresh screenshot.
+
+The Agent’s maximum access setting applies to direct CLI commands. They
+authenticate with a pairing link and do not use the app’s MCP approval
+dialog. The console host has no Resume button. Restart it locally after an
+interrupted private session, once the screen is safe.
+
 | Tool | Inputs and behavior |
 | --- | --- |
 | `list_devices` | Lists computer names, status and screen size. |
 | `request_access` | Optional `name` and `reason`. The desktop app may ask for approval. |
 | `release_access` | Gives up control of the selected computer. |
+| `get_system_info` | Reports OS, backend, resolution, scaling percentage, keyboard layout and locale. Unavailable details are null. |
+| `request_login` | Asks the user to [sign in privately](desktop.md#private-sign-in). Full control required. Accepts only the optional `device` argument. |
 | `screenshot` | Captures the full screen. |
 | `zoom` | `region` as `[x0, y0, x1, y1]` |
 | `left_click`, `right_click`, `middle_click`, `double_click`, `triple_click` | Optional `coordinate` and modifier keys in `text` |

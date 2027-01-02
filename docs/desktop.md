@@ -32,14 +32,20 @@ the lock screen and older macOS releases remain untested.
 
 ### Windows
 
-Run the Agent executable in the signed-in desktop session on 64-bit Windows 10
-or later. If Windows Firewall prompts you, allow access only on the network
-you intend to use. Windows may warn about unsigned builds.
+1. Sign in to 64-bit Windows 10 or later. Start Heyhand Agent on the desktop
+   you want to control and leave it running. Windows may warn about unsigned builds.
+2. If Windows Firewall asks, allow the Agent on your trusted private network.
+   Check that the two computers can reach each other on TCP `7890`.
+3. In Heyhand on the other computer, choose **Add a computer**. Enter the
+   Agent’s address and current code. Check the live preview before approving an AI.
 
 The Agent controls the primary monitor. Windows can silently ignore input to
 elevated windows when the Agent runs with fewer privileges. The lock screen
-and UAC prompts are outside its control. The refusal message on those screens
-has not been verified. Text entry is limited to about 30 characters per second
+and secure UAC prompts are outside its control. If Windows denies desktop
+access, Heyhand suspends the preview and input. Unlock the PC or respond
+to the prompt locally. The preview retries automatically. If local input
+also paused the Agent, choose **Resume agent**. Test this on your Windows
+version before relying on unattended operation. Text entry is limited to about 30 characters per second
 because some programs lose input at higher speeds.
 
 Testing covered Windows 11 with one monitor at 100% scaling. Higher scaling,
@@ -124,7 +130,7 @@ If you move the app, update the executable path in that entry.
 - **Copy pairing link** produces a reusable `heyhand://` URL containing the
   certificate fingerprint and token. Paste it into the app’s address field
   or use it with the [CLI](cli.md). Anyone with that link and network access
-  to the Agent can control the desktop. **Forget all computers** closes
+  to the Agent can use it up to the Agent’s access limit. **Forget all computers** closes
   connections, rotates the link and revokes saved pairings.
 - Start Heyhand with `--connect` and a pairing URL to add a computer on startup.
   Use `--mcp-port` to change its local MCP port.
@@ -135,6 +141,17 @@ Once paired, you can view the screen. The client shows **Ready** and the Agent
 shows **Connected**. Your AI calls `request_access` before it can use the
 computer. Heyhand brings the request to the front, including the selected
 computer, client name and any reason supplied by the AI.
+
+Choose **View only** for screenshots, pointer position and system info.
+**Mouse only** adds pointer actions without keyboard modifiers. **Full control**
+also allows typing, shortcuts and private sign-in. Remembering approval saves
+that level for future AI clients on this computer. Mouse clicks can still
+change data, including via an on-screen keyboard.
+
+The remote owner can lower the ceiling under **Heyhand Agent → Settings →
+Maximum access on this computer**. Pause control first if an AI is active.
+The Agent enforces this limit for direct CLI connections too. The client’s
+approval dialog applies to its own MCP sessions.
 
 | Choice | Result |
 | --- | --- |
@@ -157,13 +174,48 @@ a call. The Agent returns to **Connected** if the computer is still paired and
 online. Older clients that don’t identify an AI count as controlling from
 their first action.
 
+### Private sign-in
+
+Use version 0.1.2 or later on both computers. For example, ask your AI
+“Use Heyhand to open my dashboard. If it asks me to sign in, call
+`request_login` and wait.” The tool takes only a computer name.
+
+1. Check the computer in Heyhand, then choose **Start private sign-in**.
+   Wait for the private preview. The Agent blocks other Heyhand connections
+   from taking screenshots or interacting with the desktop.
+2. Verify the site and click the username field in the preview. Check focus,
+   enter the value in Heyhand and choose **Insert**. Repeat for the password
+   or one-time code. Submit by clicking the site’s button in the preview.
+3. Hide sensitive details before choosing **Screen is safe · Resume AI**.
+   The AI receives a status message and can take new screenshots after you
+   resume. **Cancel and stop**, loss of the private connection or ten minutes
+   in private mode stops control. Check the screen locally before resuming.
+
+Heyhand sends keystrokes to the focused control over the paired connection.
+It cannot verify the site, prevent focus changes or protect against other
+software that can read either desktop. Use only trusted computers, AI clients
+and pages. Never put credentials in chat. The AI may see personal information
+on the next screen and can use the signed-in account within its access level.
+
 ### Pause or stop
 
 | Where | Action | Effect |
 | --- | --- | --- |
 | Heyhand | **Pause agent** | Blocks new AI commands for the selected session. An action in progress can finish. You can still watch the screen. |
 | Heyhand Agent | **Pause control** or **Pause agent** | Blocks all controllers and pairing, and hides the mirror until a local user resumes. |
-| Heyhand Agent | **Stop control** or **Settings → Quit agent** | Prompts for confirmation before quitting. Closing the window only minimizes it. |
+| Heyhand Agent | Local mouse or keyboard activity while controlled | Pauses remote control where physical input detection is available. Resume explicitly on the Agent. |
+| Heyhand Agent | **Emergency stop** or **F8** by default | Interrupts actions, releases held inputs and invalidates current connections. Resume locally and approve a new AI request. |
+| Heyhand Agent | **Settings → Quit agent** | Prompts before quitting. Closing the window only minimizes it. |
+
+Change the stop key to **F6**, **F7** or **F8** in Settings. Global input
+detection depends on the native observer on macOS, Windows or X11. Check
+the indicator in the Agent. On Wayland or if the observer is unavailable,
+use the on-screen stop button or the shortcut with the Agent focused.
+The console host does not run the desktop input observer.
+
+Emergency stop clears remembered approvals in a connected Heyhand app when
+it receives the stop. It does not invalidate pairing links. To revoke a
+link use **Forget all computers**.
 
 Reopening Heyhand Agent with the same state folder brings the running window
 forward. To resume a remote pause, use **Resume** on that computer. After

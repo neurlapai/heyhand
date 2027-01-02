@@ -5,7 +5,7 @@ use crate::session::{lock, Session, SharedView, Status, View};
 use anyhow::{anyhow, bail, Result};
 use heyhand_cli::computer::Output;
 use heyhand_cli::mcp::{self, DEVICE, LIST_DEVICES, RELEASE_ACCESS, REQUEST_ACCESS};
-use heyhand_core::pairing::Pairing;
+use heyhand_core::{pairing::Pairing, Level};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -37,6 +37,7 @@ pub struct Caller {
 
 /// An AI that was let onto a computer.
 struct Access {
+    level: Level,
     ai: String,
     /// The MCP session it was given to.
     holder: String,
@@ -67,6 +68,7 @@ pub struct Device {
     session: Option<Arc<Session>>,
     /// Whether an AI is let on without the user being asked. Kept across restarts.
     open: bool,
+    remembered: Level,
     access: Option<Access>,
     ask: Option<Ask>,
     /// The MCP session whose request the user turned down, until it is told.
@@ -84,6 +86,7 @@ impl Device {
             view: Arc::new(Mutex::new(View::new())),
             session: None,
             open: false,
+            remembered: Level::Full,
             access: None,
             ask: None,
             refused: None,
@@ -91,12 +94,13 @@ impl Device {
     }
 
     /// Lets `ask` onto the computer in place of whoever was on it.
-    fn grant(&mut self, ask: Ask) {
+    fn grant(&mut self, ask: Ask, level: Level) {
+        let level = level.min(lock(&self.view).status.limit());
         if let Some(session) = &self.session {
-            session.set_controller(Some(&ask.ai));
+            session.set_controller(Some(&ask.ai), level);
             session.note(format!("{} was given access", ask.ai), false);
         }
-        self.access = Some(Access { ai: ask.ai, holder: ask.holder, used: Instant::now() });
+        self.access = Some(Access { level, ai: ask.ai, holder: ask.holder, used: Instant::now() });
         (self.ask, self.refused) = (None, None);
     }
 
@@ -104,7 +108,7 @@ impl Device {
     fn end_access(&mut self, why: &str) {
         if let Some(access) = self.access.take() {
             if let Some(session) = &self.session {
-                session.set_controller(None);
+                session.set_controller(None, Level::View);
                 session.note(format!("{}'s access ended: {why}", access.ai), false);
             }
         }
@@ -136,6 +140,8 @@ pub struct Row {
     pub asking: Option<(String, Option<String>)>,
     /// Whether an AI is let on without the user being asked.
     pub open: bool,
+    pub level: Level,
+    pub request_id: Option<String>,
 }
 
 pub struct Devices {
@@ -170,6 +176,10 @@ impl Devices {
                         name: text("name").and_then(|name| tidy(&name)),
                         seen: text("seen").and_then(|name| tidy(&name)),
                         wanted: entry.get("connect").and_then(Value::as_bool).unwrap_or(false),
+                        remembered: entry
+                            .get("level")
+                            .map(|l| serde_json::from_value(l.clone()).unwrap_or(Level::View))
+                            .unwrap_or_default(),
                         open: entry.get("open").and_then(Value::as_bool).unwrap_or(false),
                         ..Device::new(id, pairing)
                     });
@@ -192,7 +202,7 @@ impl Devices {
             .list
             .iter()
             .map(|d| {
-                json!({ "link": d.pairing.to_url(), "name": d.name, "seen": d.seen, "connect": d.wanted, "open": d.open })
+                json!({ "link": d.pairing.to_url(), "name": d.name, "seen": d.seen, "connect": d.wanted, "open": d.open, "level":d.remembered })
             })
             .collect();
         let _ = crate::write_private(&self.file, Value::Array(entries).to_string().as_bytes());
@@ -262,6 +272,8 @@ impl Devices {
                 ai: d.access.as_ref().map(|access| access.ai.clone()),
                 asking: d.ask.as_ref().map(|ask| (ask.ai.clone(), ask.reason.clone())),
                 open: d.open,
+                level: d.access.as_ref().map_or(d.remembered, |a| a.level),
+                request_id: d.ask.as_ref().map(|a| a.holder.clone()),
             })
             .collect()
     }
@@ -271,6 +283,10 @@ impl Devices {
         if let Some(id) = self.at(&pairing.host, pairing.port) {
             self.disconnect_quietly(id);
             if let Some(device) = self.find_mut(id) {
+                if device.pairing != pairing {
+                    device.open = false;
+                    device.remembered = Level::Full;
+                }
                 device.pairing = pairing;
             }
             self.save();
@@ -291,13 +307,18 @@ impl Devices {
     /// Answers the AI that is asking for a device. Letting it on takes the
     /// computer from an AI that had it; `always` also lets every later one on
     /// without asking.
-    pub fn answer(&mut self, id: u64, allow: bool, always: bool) {
+    pub fn answer(&mut self, id: u64, allow: bool, always: bool, level: Level, expected: &str) {
         let Some(device) = self.find_mut(id) else { return };
+        if !device.ask.as_ref().is_some_and(|ask| ask.holder == expected) {
+            return;
+        }
         let Some(ask) = device.ask.take() else { return };
         if allow {
-            device.grant(ask);
-            if always {
-                device.open = true;
+            let level = level.min(lock(&device.view).status.limit());
+            device.grant(ask, level);
+            if always || device.open {
+                device.open = always;
+                device.remembered = level;
                 self.save();
             }
         } else {
@@ -323,15 +344,31 @@ impl Devices {
         }
     }
 
-    /// Ends what has run out: access that went unused, and requests whose AI stopped asking.
+    pub fn pending_login(&self) -> Option<(String, String, Arc<crate::login::SignIn>)> {
+        self.list.iter().find_map(|d| {
+            let s = lock(&d.session.as_ref()?.login).clone()?;
+            s.pending().then(|| (self.label_of(d.id), d.access.as_ref().map_or_else(String::new, |a| a.ai.clone()), s))
+        })
+    }
+    /// Ends unused access and requests whose AI stopped asking.
     pub fn expire(&mut self) {
+        let mut dirty = false;
         for device in &mut self.list {
+            if device.session.as_ref().is_some_and(|s| s.revoked.swap(false, std::sync::atomic::Ordering::AcqRel)) {
+                device.end_access("emergency stop");
+                device.ask = None;
+                device.open = false;
+                dirty = true;
+            }
             if device.access.as_ref().is_some_and(|access| access.used.elapsed() > IDLE) {
                 device.end_access("not used for a while");
             }
             if device.ask.as_ref().is_some_and(|ask| ask.asked.elapsed() > ASK_KEPT) {
                 device.ask = None;
             }
+        }
+        if dirty {
+            self.save();
         }
     }
 
@@ -508,7 +545,7 @@ impl Devices {
                     _ => "",
                 };
                 let state = match (&row.status, row.on) {
-                    (Status::RemotePaused, true) => "control paused on the remote computer".to_owned(),
+                    (state, true) if state.blocked().is_some() => state.blocked().unwrap().into(),
                     _ if row.paused => "agent control paused by the user".to_owned(),
                     (Status::Connected { width, height, .. }, true) => {
                         format!("connected, screen {width} x {height}")
@@ -538,10 +575,13 @@ pub fn run_tool(devices: &Shared, caller: &Caller, name: &str, input: &Value) ->
     if name == REQUEST_ACCESS {
         return request(devices, caller, id, &session, input);
     }
-    let generation = {
+    let (generation, login) = {
         let mut list = lock(devices);
         let label = list.label_of(id);
         let device = list.find_mut(id).ok_or_else(|| anyhow!("{label:?} was removed from the Heyhand app"))?;
+        if !device.session.as_ref().is_some_and(|current| Arc::ptr_eq(current, &session)) {
+            bail!("Connection changed. Request access again.");
+        }
         let mine = device.access.as_mut().filter(|access| access.holder == caller.session);
         if name == RELEASE_ACCESS {
             return Ok(Output::Text(match mine {
@@ -558,8 +598,33 @@ pub fn run_tool(devices: &Shared, caller: &Caller, name: &str, input: &Value) ->
                 "you have not been let onto {label:?}: call `request_access` first, and wait for the user to allow it"
             ),
         }
-        session.generation()
+        let login = if name == mcp::LOGIN {
+            if !device.access.as_ref().is_some_and(|a| a.level == Level::Full) {
+                bail!("Private sign-in requires full control.")
+            }
+            if input.as_object().is_none_or(|args| args.keys().any(|k| k != DEVICE)) {
+                bail!("Only device is accepted for private sign-in.")
+            }
+            let login = session.request_login()?;
+            if let Some(wake) = &list.waker {
+                wake();
+            }
+            Some(login)
+        } else {
+            None
+        };
+        (session.generation(), login)
     };
+    if let Some(login) = login {
+        let result = login.wait(ANSWER_WAIT);
+        if !login.pending() {
+            let mut slot = lock(&session.login);
+            if slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, &login)) {
+                *slot = None;
+            }
+        }
+        return Ok(Output::Text(result.into()));
+    }
     // The rest of the input is the tool's own.
     let mut input = input.clone();
     if let Some(fields) = input.as_object_mut() {
@@ -582,18 +647,32 @@ fn request(devices: &Shared, caller: &Caller, id: u64, session: &Session, input:
             return Ok(Output::Text(format!("Access granted to {label:?}, but control is paused. Wait for the user to resume before taking a screenshot.")));
         }
         session.warm();
+        let list = lock(devices);
+        let device = list.find(id).ok_or_else(gone)?;
+        let access = device
+            .access
+            .as_ref()
+            .filter(|a| a.holder == caller.session)
+            .ok_or_else(|| anyhow!("Access changed while connecting"))?;
+        let mode = access.level.min(lock(&device.view).status.limit()).label();
         Ok(Output::Text(format!(
-            "Access to {label:?} granted. Take a screenshot to see its screen, and call `release_access` when your work there is done."
+            "Access to {label:?} granted ({mode}). Take a screenshot to see its screen, and call `release_access` when your work there is done."
         )))
     };
     {
         let mut list = lock(devices);
         let label = list.label_of(id);
         let device = list.find_mut(id).ok_or_else(gone)?;
+        if session.login_active() {
+            bail!(heyhand_core::PRIVATE);
+        }
         if let Some(access) = device.access.as_mut().filter(|access| access.holder == caller.session) {
             access.used = Instant::now();
             drop(list);
             return granted(&label);
+        }
+        if let Some(reason) = lock(&device.view).status.blocked() {
+            bail!(reason);
         }
         // The answer to a request that stopped waiting before the user turned it down.
         if device.refused.as_deref() == Some(caller.session.as_str()) {
@@ -605,7 +684,7 @@ fn request(devices: &Shared, caller: &Caller, id: u64, session: &Session, input:
         // without giving it back, as a program that is closed does. Taking it
         // from one at work is the user's to decide.
         if device.open && device.access.as_ref().is_none_or(|access| access.used.elapsed() > BUSY) {
-            device.grant(ask);
+            device.grant(ask, device.remembered);
             drop(list);
             return granted(&label);
         }
@@ -717,6 +796,40 @@ mod tests {
     }
 
     #[test]
+    fn emergency_clears_automatic_approval_and_the_current_grant() {
+        let mut list = devices("emergency");
+        let id = list.add(pairing("127.0.0.1"));
+        list.connect(id, || {});
+        list.set_open(id, true);
+        let device = list.find_mut(id).unwrap();
+        device.grant(Ask { ai: "Test".into(), reason: None, holder: "one".into(), asked: Instant::now() }, Level::Full);
+        device.session.as_ref().unwrap().revoked.store(true, std::sync::atomic::Ordering::Release);
+        list.expire();
+        assert!(list.find(id).unwrap().access.is_none());
+        let saved = Devices::load(&list.file, Path::new("/nonexistent"));
+        assert!(!saved.list[0].open);
+        list.stop_all();
+    }
+
+    #[test]
+    fn remembered_access_is_scoped_to_the_approved_pairing() {
+        let mut list = devices("remember-level");
+        let id = list.add(pairing("127.0.0.1"));
+        list.find_mut(id).unwrap().ask =
+            Some(Ask { ai: "AI".into(), reason: None, holder: "current".into(), asked: Instant::now() });
+        list.answer(id, true, true, Level::Full, "previous");
+        assert!(list.find(id).unwrap().access.is_none());
+        list.answer(id, true, true, Level::View, "current");
+        let mut saved = Devices::load(&list.file, Path::new("/nonexistent"));
+        assert!(saved.list[0].open);
+        assert_eq!(saved.list[0].remembered, Level::View);
+        let mut another = pairing("127.0.0.1");
+        another.token = "changed".into();
+        saved.add(another);
+        assert!(!saved.list[0].open);
+    }
+
+    #[test]
     fn the_same_address_is_the_same_device() {
         let mut list = devices("same");
         let first = list.add(pairing("10.0.0.1"));
@@ -788,7 +901,7 @@ mod tests {
         };
         assert!(call("one", LIST_DEVICES).contains("waiting for approval"));
         assert_eq!(seen, ("Claude Code".to_owned(), Some("Check the build".to_owned())));
-        lock(&shared).answer(a, false, false);
+        lock(&shared).answer(a, false, false, Level::Full, "one");
         assert!(asking.join().unwrap().unwrap_err().contains("declined"));
         assert!(call("one", "screenshot").contains("request_access"));
 
@@ -802,7 +915,7 @@ mod tests {
         while lock(&shared).rows()[0].asking.is_none() {
             std::thread::sleep(Duration::from_millis(20));
         }
-        lock(&shared).answer(a, true, false);
+        lock(&shared).answer(a, true, false, Level::Full, "one");
         assert!(asking.join().unwrap());
         assert_eq!(lock(&shared).rows()[0].ai.as_deref(), Some(UNNAMED));
         assert!(!call("one", "screenshot").contains("request_access"), "it gets as far as the network");
@@ -826,7 +939,7 @@ mod tests {
         while lock(&shared).rows()[0].asking.is_none() {
             std::thread::sleep(Duration::from_millis(20));
         }
-        lock(&shared).answer(a, false, false);
+        lock(&shared).answer(a, false, false, Level::Full, "three");
         assert!(!third.join().unwrap());
         // One that went quiet, as a closed program does, is replaced without a question.
         lock(&shared).idle_for(a, BUSY + Duration::from_secs(1));

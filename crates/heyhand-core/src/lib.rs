@@ -16,6 +16,45 @@ use std::io::{self, Read, Write};
 /// Existing wire message for a deliberate pause. The mirror can wait on the same connection.
 pub const CONTROL_PAUSED: &str = "control is paused at the remote computer: someone there has to resume it";
 
+pub const PROTECTED: &str =
+    "Windows is locked or waiting for local approval. Wait for the user on the remote computer.";
+pub const TAKEN_OVER: &str = "Local activity detected. Wait for the user to resume control in Heyhand Agent.";
+pub const EMERGENCY: &str = "Emergency stop. The local user must resume and approve a new session.";
+pub const PRIVATE: &str = "Private sign-in in progress. Wait for the user to finish in Heyhand.";
+
+/// Ordered by capability. The Agent always enforces its own upper bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    View,
+    Mouse,
+    #[default]
+    Full,
+}
+impl Level {
+    pub const ALL: [Level; 3] = [Self::View, Self::Mouse, Self::Full];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::View => "View only",
+            Self::Mouse => "Mouse only",
+            Self::Full => "Full control",
+        }
+    }
+
+    pub fn allows(self, request: &Request) -> bool {
+        use Request::*;
+        match request {
+            Screenshot { .. } | CursorPosition | SystemInfo => true,
+            Click { modifiers, .. } | Drag { modifiers, .. } | Scroll { modifiers, .. } => {
+                self >= Self::Mouse && (modifiers.is_none() || self == Self::Full)
+            }
+            MouseMove { .. } | MouseDown { .. } | MouseUp { .. } => self >= Self::Mouse,
+            Type { .. } | Key { .. } | HoldKey { .. } | PrivateLogin { .. } => self == Self::Full,
+            _ => false,
+        }
+    }
+}
+
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_PORT: u16 = 7890;
 /// The name both sides put in the TLS handshake. Trust comes from the pinned
@@ -56,6 +95,8 @@ pub enum Request {
         /// not say.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         controller: Option<String>,
+        #[serde(default)]
+        level: Level,
     },
     /// Sent first, in place of `Hello`, by a controller that has the code the
     /// agent shows and nothing else. `message` is its half of the key
@@ -93,6 +134,10 @@ pub enum Request {
         /// for this one.
         #[serde(default)]
         plain: bool,
+    },
+    SystemInfo,
+    PrivateLogin {
+        begin: bool,
     },
     CursorPosition,
     MouseMove {
@@ -157,6 +202,13 @@ pub enum Response {
         /// What the remote computer calls itself. Empty from an agent that does not say.
         #[serde(default)]
         name: String,
+        #[serde(default)]
+        controls: bool,
+        #[serde(default)]
+        level: Level,
+    },
+    SystemInfo {
+        details: serde_json::Value,
     },
     /// The image bytes follow in the next frame. `pointer` is where the mouse
     /// pointer was at capture, in display pixels.
@@ -210,11 +262,11 @@ pub fn read_frame(r: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
 }
 
 pub fn write_json(w: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
-    write_frame(w, &serde_json::to_vec(value)?)
+    write_frame(w, &zeroize::Zeroizing::new(serde_json::to_vec(value)?))
 }
 
 pub fn read_json<T: for<'de> Deserialize<'de>>(r: &mut impl Read, max: usize) -> io::Result<T> {
-    let frame = read_frame(r, max)?;
+    let frame = zeroize::Zeroizing::new(read_frame(r, max)?);
     serde_json::from_slice(&frame).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
@@ -257,6 +309,15 @@ pub fn config_dir(name: &str, former: &[&str]) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_agents_do_not_advertise_private_sign_in() {
+        let response: Response =
+            serde_json::from_str(r#"{"type":"hello","version":1,"width":800,"height":600,"backend":"test"}"#).unwrap();
+        assert!(matches!(response, Response::Hello { controls: false, level: Level::Full, .. }));
+        let request: Request = serde_json::from_str(r#"{"op":"hello","version":1,"token":"test"}"#).unwrap();
+        assert!(matches!(request, Request::Hello { level: Level::Full, .. }));
+    }
 
     #[test]
     fn frames_round_trip() {

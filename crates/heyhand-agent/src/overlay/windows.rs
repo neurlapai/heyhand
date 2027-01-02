@@ -19,10 +19,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetSystemMetrics, PeekMessageW, PostThreadMessageW, RegisterClassW, SetWindowDisplayAffinity, SetWindowPos,
     SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, UpdateLayeredWindow, HWND_TOPMOST,
-    LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WDA_EXCLUDEFROMCAPTURE, WH_MOUSE_LL, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG, MSLLHOOKSTRUCT, PM_REMOVE,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 /// Starts the indicator on a thread of its own. Returns whether this system can show one.
@@ -193,7 +194,7 @@ static WATCHED: AtomicPtr<State> = AtomicPtr::new(null_mut());
 unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let state = WATCHED.load(Ordering::Relaxed);
     let what = match wparam as u32 {
-        WM_MOUSEMOVE => Some(Mouse::Moved),
+        WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_RBUTTONDOWN | WM_MBUTTONDOWN => Some(Mouse::Moved),
         WM_LBUTTONDOWN => Some(Mouse::Down),
         WM_LBUTTONUP => Some(Mouse::Up),
         _ => None,
@@ -201,8 +202,23 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     if let (true, false, Some(what)) = (code >= 0, state.is_null(), what) {
         let event = &*(lparam as *const MSLLHOOKSTRUCT);
         let real = event.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) == 0;
+        if real && what != Mouse::Up {
+            (*state).local_input(false);
+        }
         if (*state).pointing.mouse(what, (event.pt.x, event.pt.y), real) {
             return 1;
+        }
+    }
+    CallNextHookEx(null_mut(), code, wparam, lparam)
+}
+
+// No text translation or storage. Ignore synthetic input, including Heyhand.
+unsafe extern "system" fn activity(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let state = WATCHED.load(Ordering::Acquire);
+    if code >= 0 && !state.is_null() && matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        let event = &*(lparam as *const KBDLLHOOKSTRUCT);
+        if event.flags & LLKHF_INJECTED == 0 {
+            (*state).local_input(event.vkCode == 0x6f + u32::from((*state).key()));
         }
     }
     CallNextHookEx(null_mut(), code, wparam, lparam)
@@ -216,9 +232,20 @@ fn watch(watcher: &AtomicU32) {
         if hook.is_null() {
             return;
         }
+        let keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(activity), GetModuleHandleW(null()), 0);
+        let state = WATCHED.load(Ordering::Acquire);
+        if !state.is_null() {
+            (*state).observing.store(!keys.is_null(), Ordering::Release);
+        }
         watcher.store(GetCurrentThreadId(), Ordering::Relaxed);
         let mut message: MSG = zeroed();
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {}
+        if !keys.is_null() {
+            UnhookWindowsHookEx(keys);
+        }
+        if !state.is_null() {
+            (*state).observing.store(false, Ordering::Release);
+        }
         UnhookWindowsHookEx(hook);
     }
 }
