@@ -146,6 +146,10 @@ notification for access, private sign-in, human assistance or a dropped
 connection. Open Heyhand to review requests. Notifications leave out computer
 names, addresses and the AI’s message. Your OS notification settings apply.
 On macOS, use the installed app and allow notifications when prompted.
+If Heyhand reports **Notifications are off**, choose **Open Settings** and
+enable alerts. Return to Heyhand to refresh the message. You can dismiss
+it for this session. On Linux, the desktop may silently suppress banners,
+so Heyhand can only report delivery errors it receives.
 
 Choose **View only** for screenshots, pointer position and system info.
 **Mouse only** adds pointer actions without keyboard modifiers. **Full control**

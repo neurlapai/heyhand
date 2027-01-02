@@ -140,7 +140,8 @@ fn run() -> Result<()> {
         options,
         Box::new(move |cc| {
             let (ctx, used) = (cc.egui_ctx.clone(), devices.clone());
-            lock(&devices).wake_with(notifications::desktop(ctx.clone()));
+            let (notifications, wake) = notifications::desktop(ctx.clone());
+            lock(&devices).wake_with(wake);
             // Access runs out whether or not the window is drawn.
             let timed = devices.clone();
             std::thread::spawn(move || loop {
@@ -152,6 +153,7 @@ fn run() -> Result<()> {
             let updater = heyhand_update::Updater::start(heyhand_update::Product::App, &config_dir, busy, repaint);
             Ok(Box::new(App {
                 brand: Brand::install(&cc.egui_ctx, Product::App),
+                notifications,
                 sidebar: true,
                 fit: true,
                 updater,
@@ -186,6 +188,7 @@ const DEVICES_HEIGHT: f32 = 204.0;
 
 struct App {
     brand: Brand,
+    notifications: notifications::Desktop,
     sidebar: bool,
     fit: bool,
     /// Looks for newer versions of the app.
@@ -853,6 +856,7 @@ impl App {
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 8)))
             .show_separator_line(false)
             .show(ui, |ui| self.toolbar(ui, row));
+        self.notifications.show(ui, &self.brand);
         let Some(row) = row else {
             (self.selected, self.texture, self.shown, self.ring) = (None, None, None, None);
             self.empty(ui, None);

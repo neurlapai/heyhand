@@ -12,7 +12,7 @@
 
 ### Setup and everyday use
 
-- **Desktop notifications.** Get an alert when Heyhand is in the background and your AI needs access, sign-in or help, or a computer disconnects.
+- **Desktop notifications.** Get alerts for access requests, sign-in, assistance and lost connections. If notifications are off, open system settings from Heyhand.
 - **Reconnection.** Heyhand retries dropped connections and requires a fresh AI screenshot before further input. Interrupted actions are never replayed automatically.
 - **Guided setup.** Connect Codex, Claude Code, Antigravity or Cursor without copying a private URL.
 - **Windows.** Get help with pairing and see when Windows needs local approval or unlocking.
