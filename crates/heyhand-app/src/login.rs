@@ -4,13 +4,15 @@ use crate::session::lock;
 use eframe::egui;
 use heyhand_core::{client::Connection, pairing::Pairing, Button, ImageFormat, Request};
 use heyhand_ui::{dialog, primary, text, Brand, Icon, Weight, ACCENT, ICE, MUTED, RAISED};
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 enum Input {
     Click([i32; 2]),
-    Insert(Zeroizing<String>),
+    Text(Zeroizing<String>),
+    Key(&'static str),
     Finish,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,14 +25,27 @@ enum Phase {
     Cancelled,
     Failed,
 }
+const MAX_INPUTS: usize = 128;
+const MAX_TEXT: usize = 1024;
+
 struct State {
     phase: Phase,
-    input: Option<Input>,
+    inputs: VecDeque<Input>,
     busy: bool,
     frame: Option<egui::ColorImage>,
     size: [u32; 2],
-    focused: bool,
 }
+impl State {
+    fn enqueue(&mut self, input: Input) -> bool {
+        if self.phase != Phase::Active || self.inputs.len() >= MAX_INPUTS {
+            return false;
+        }
+        self.busy = true;
+        self.inputs.push_back(input);
+        true
+    }
+}
+
 pub struct SignIn {
     pairing: Pairing,
     state: Mutex<State>,
@@ -42,11 +57,10 @@ impl SignIn {
             pairing,
             state: Mutex::new(State {
                 phase: Phase::Prompt,
-                input: None,
+                inputs: VecDeque::new(),
                 busy: false,
                 frame: None,
                 size: [0; 2],
-                focused: false,
             }),
             changed: Condvar::new(),
         }
@@ -60,7 +74,7 @@ impl SignIn {
             return;
         }
         s.phase = phase;
-        s.input = None;
+        s.inputs.clear();
         s.frame = None;
         self.changed.notify_all();
     }
@@ -106,30 +120,31 @@ impl SignIn {
         let size = [conn.info().width, conn.info().height];
         let started = Instant::now();
         while self.pending() && started.elapsed() < Duration::from_secs(600) {
-            let input = lock(&self.state).input.take();
-            let clicked = matches!(input, Some(Input::Click(_)));
-            let inserted = matches!(input, Some(Input::Insert(_)));
-            if !self.pending() {
-                break;
-            }
-            match input {
-                Some(Input::Click(at)) => {
-                    conn.act(&Request::Click { at: Some(at), button: Button::Left, count: 1, modifiers: None })?
-                }
-                Some(Input::Insert(mut value)) => {
-                    let mut request = Request::Type { text: std::mem::take(&mut *value) };
-                    let result = conn.act(&request);
-                    if let Request::Type { text } = &mut request {
-                        text.zeroize();
+            // Keep clicks, typing and form navigation in order even while a
+            // previous frame is in flight. Refresh between bursts of input.
+            let count = lock(&self.state).inputs.len().min(16);
+            for _ in 0..count {
+                let input = lock(&self.state).inputs.pop_front();
+                match input {
+                    Some(Input::Click(at)) => {
+                        conn.act(&Request::Click { at: Some(at), button: Button::Left, count: 1, modifiers: None })?
                     }
-                    result?;
+                    Some(Input::Text(mut value)) => {
+                        let mut request = Request::Type { text: std::mem::take(&mut *value) };
+                        let result = conn.act(&request);
+                        if let Request::Type { text } = &mut request {
+                            text.zeroize();
+                        }
+                        result?;
+                    }
+                    Some(Input::Key(combo)) => conn.act(&Request::Key { combo: combo.into(), repeat: 1 })?,
+                    Some(Input::Finish) => {
+                        conn.act(&Request::PrivateLogin { begin: false })?;
+                        self.finish(Phase::Done);
+                        return Ok(());
+                    }
+                    None => return Ok(()), // cancelled and cleared
                 }
-                Some(Input::Finish) => {
-                    conn.act(&Request::PrivateLogin { begin: false })?;
-                    self.finish(Phase::Done);
-                    return Ok(());
-                }
-                None => {}
             }
             let shot = conn.screenshot(None, Some((1440, 1440)), true, ImageFormat::Jpeg, false)?;
             let rgb = image::load_from_memory_with_format(&shot.data, image::ImageFormat::Jpeg)?.into_rgb8();
@@ -142,13 +157,17 @@ impl SignIn {
             }
             s.frame = Some(egui::ColorImage::from_rgb([rgb.width() as usize, rgb.height() as usize], &rgb));
             s.size = size;
-            if clicked || inserted {
-                s.focused = clicked;
-                s.busy = false;
-            }
+            s.busy = !s.inputs.is_empty();
             drop(s);
             ctx.request_repaint();
-            std::thread::sleep(Duration::from_millis(150));
+            // New input wakes the worker immediately, even between captures.
+            drop(
+                self.changed
+                    .wait_timeout_while(lock(&self.state), Duration::from_millis(100), |s| {
+                        s.phase == Phase::Active && s.inputs.is_empty()
+                    })
+                    .unwrap(),
+            );
         }
         // Dropping an unfinished private connection leaves the remote Agent stopped.
         self.cancel();
@@ -159,13 +178,72 @@ impl SignIn {
 #[derive(Default)]
 pub struct LoginDialog {
     active: Option<Arc<SignIn>>,
-    email: Zeroizing<String>,
-    password: Zeroizing<String>,
-    show_password: bool,
+    keyboard: Option<egui::Id>,
+    warning: Option<&'static str>,
     details: bool,
     preview: Option<egui::TextureHandle>,
 }
 impl LoginDialog {
+    // Intercept input before egui can use Tab for focus navigation, Enter
+    // for a local button, or pasted text in a widget behind the modal.
+    pub fn handle_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        use egui::{Event, Key};
+        let Some(sign) = &self.active else { return };
+        if !raw.focused || !self.keyboard.is_some_and(|id| ctx.memory(|m| m.has_focus(id))) {
+            self.keyboard = None;
+        }
+        let mut state = lock(&sign.state);
+        if state.phase != Phase::Active {
+            self.keyboard = None;
+            return;
+        }
+        raw.events.retain_mut(|event| {
+            match event {
+                Event::WindowFocused(false)
+                | Event::PointerButton { pressed: true, .. }
+                | Event::Key { key: Key::Escape, pressed: true, .. } => {
+                    self.keyboard = None;
+                    return true;
+                }
+                _ => {}
+            }
+            let input = match event {
+                Event::Text(value) | Event::Paste(value) | Event::Ime(egui::ImeEvent::Commit(value)) => {
+                    let text = Zeroizing::new(std::mem::take(value));
+                    if self.keyboard.is_none() || text.is_empty() {
+                        return false;
+                    }
+                    if text.len() > MAX_TEXT || text.chars().any(char::is_control) {
+                        self.warning = Some("Use one line of text, up to 1,024 bytes.");
+                        return false;
+                    }
+                    Input::Text(text)
+                }
+                Event::Key { key, pressed, modifiers, repeat, .. } if self.keyboard.is_some() => {
+                    if !*pressed || modifiers.command || modifiers.ctrl || modifiers.alt || modifiers.mac_cmd {
+                        return false;
+                    }
+                    Input::Key(match key {
+                        Key::Tab if modifiers.shift => "Shift+Tab",
+                        Key::Tab => "Tab",
+                        Key::Backspace => "BackSpace",
+                        Key::Enter if !*repeat => "Return",
+                        _ => return false, // printable characters arrive as Text
+                    })
+                }
+                _ => return true,
+            };
+            if state.enqueue(input) {
+                self.warning = None;
+                sign.changed.notify_all();
+            } else {
+                self.keyboard = None;
+                self.warning = Some("Input paused. Check the field and click again.");
+            }
+            false
+        });
+    }
+
     pub fn show(&mut self, ctx: &egui::Context, brand: &Brand, pending: Option<(String, String, Arc<SignIn>)>) {
         let Some((label, ai, sign)) = pending else {
             if self.active.is_some() {
@@ -183,7 +261,7 @@ impl LoginDialog {
                 self.prompt(ui, brand, &sign, &ai, &label, phase);
             });
         } else if matches!(phase, Phase::Active | Phase::Resuming) {
-            dialog(ctx, "private-login", 920., |ui| {
+            dialog(ctx, "private-login", 1040., |ui| {
                 ui.spacing_mut().item_spacing.y = 10.;
                 ui.horizontal(|ui| {
                     ui.add(brand.glyph(Icon::Lock, 21., ICE));
@@ -196,9 +274,6 @@ impl LoginDialog {
                     });
                 });
                 let mut s = lock(&sign.state);
-                if !ui.input(|i| i.focused) {
-                    self.show_password = false;
-                }
                 if let Some(frame) = s.frame.take() {
                     if let Some(texture) = &mut self.preview {
                         texture.set(frame, egui::TextureOptions::LINEAR)
@@ -209,7 +284,7 @@ impl LoginDialog {
                 if let Some(tex) = &self.preview {
                     let size = tex.resolution_vec2();
                     let scale =
-                        (ui.available_width() / size.x).min((ctx.content_rect().height() - 332.).max(118.) / size.y);
+                        (ui.available_width() / size.x).min((ctx.content_rect().height() - 206.).max(118.) / size.y);
                     let response = ui
                         .vertical_centered(|ui| {
                             ui.add(
@@ -219,74 +294,49 @@ impl LoginDialog {
                             )
                         })
                         .inner;
-                    if !s.busy && response.clicked() {
+                    if response.clicked_by(egui::PointerButton::Primary) {
                         if let Some(point) = response.interact_pointer_pos() {
                             let uv = (point - response.rect.min) / response.rect.size();
-                            let at = [(uv.x * s.size[0] as f32) as i32, (uv.y * s.size[1] as f32) as i32];
-                            s.input = Some(Input::Click(at));
-                            s.busy = true;
-                            s.focused = false;
+                            let at = [uv.x, uv.y].map(|v| v.clamp(0., 1.));
+                            let at =
+                                std::array::from_fn(|i| ((at[i] * s.size[i] as f32) as i32).min(s.size[i] as i32 - 1));
+                            if s.enqueue(Input::Click(at)) {
+                                self.warning = None;
+                                response.request_focus();
+                                self.keyboard = Some(response.id);
+                                sign.changed.notify_all();
+                            }
                         }
                     }
+                    if self.keyboard.is_some() && response.has_focus() {
+                        ui.painter().rect_stroke(
+                            response.rect.expand(2.),
+                            11.,
+                            egui::Stroke::new(1.5, ICE),
+                            egui::StrokeKind::Outside,
+                        );
+                    } else {
+                        self.keyboard = None;
+                    }
                 }
-                let instruction = if s.busy {
-                    "Updating the preview…"
-                } else if s.focused {
-                    "Check the cursor, then insert the matching value."
-                } else {
-                    "Verify the site, then click a field in the preview."
-                };
-                ui.label(text(instruction, Weight::Medium, 14.).color(MUTED));
-                for (name, value, secret) in
-                    [("Email or username", &mut self.email, false), ("Password or code", &mut self.password, true)]
-                {
-                    ui.horizontal(|ui| {
-                        ui.add_sized([148., 24.], egui::Label::new(name));
-                        let gap = ui.spacing().item_spacing.x;
-                        let toggle_width = if secret { 58. + gap } else { 0. };
-                        let edit = egui::TextEdit::singleline(&mut **value)
-                            .password(secret && !self.show_password)
-                            .margin(egui::Margin::symmetric(10, 10))
-                            .desired_width(ui.available_width() - toggle_width - gap - 106.)
-                            .show(ui);
-                        // A later prompt must not be able to undo back to an earlier secret.
-                        let mut state = edit.state;
-                        state.clear_undoer();
-                        state.store(ui.ctx(), edit.response.id);
-                        if secret {
-                            let label = if self.show_password { "Hide" } else { "Show" };
-                            let toggle = egui::Button::new(text(label, Weight::SemiBold, 14.).color(heyhand_ui::ICE))
-                                .frame_when_inactive(false);
-                            if ui.add_sized([58., 32.], toggle).clicked() {
-                                self.show_password = !self.show_password;
-                                edit.response.request_focus();
-                            }
-                        }
-                        let valid = !value.is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control);
-                        let insert = brand.action(Icon::Keyboard, "Insert").gap(7.).min_size(egui::vec2(106., 38.));
-                        if ui.add_enabled(s.focused && !s.busy && valid, insert).clicked() {
-                            if secret {
-                                self.show_password = false;
-                            }
-                            s.input = Some(Input::Insert(std::mem::take(value)));
-                            s.busy = true;
-                            s.focused = false;
-                        }
-                    });
-                }
-                ui.add_space(4.);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        text("Submit in the preview. Hide sensitive details before resuming.", Weight::Medium, 13.)
-                            .color(MUTED),
-                    );
+                    let hint = self.warning.unwrap_or(if self.keyboard.is_some() {
+                        "Hide sensitive details before resuming."
+                    } else {
+                        "Check the site, then click a field and type."
+                    });
+                    ui.label(text(hint, Weight::Medium, 13.).color(if self.warning.is_some() {
+                        heyhand_ui::AMBER
+                    } else {
+                        MUTED
+                    }));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let resume = primary("Resume AI").min_size(egui::vec2(148., 42.));
                         if ui.add_enabled(!s.busy, resume).clicked() {
-                            self.show_password = false;
+                            self.keyboard = None;
+                            s.enqueue(Input::Finish);
                             s.phase = Phase::Resuming;
-                            s.input = Some(Input::Finish);
-                            s.busy = true;
+                            sign.changed.notify_all();
                         }
                         let stop = secondary("Cancel and stop").min_size(egui::vec2(154., 42.));
                         if ui.add_enabled(s.phase != Phase::Resuming, stop).clicked() {
@@ -368,10 +418,10 @@ mod tests {
         let sign = prompt();
         assert!(sign.wait(Duration::ZERO).contains("pending"));
         assert!(sign.pending());
-        lock(&sign.state).input = Some(Input::Insert(Zeroizing::new("dummy-secret".into())));
+        lock(&sign.state).inputs.push_back(Input::Text(Zeroizing::new("dummy-secret".into())));
         sign.cancel();
         sign.finish(Phase::Done);
-        assert!(lock(&sign.state).input.is_none());
+        assert!(lock(&sign.state).inputs.is_empty());
         assert!(sign.wait(Duration::ZERO).contains("cancelled"));
         assert!(!sign.pending());
     }
@@ -397,12 +447,13 @@ mod tests {
             self.frame(vec![], true)
         }
         fn frame(&mut self, events: Vec<egui::Event>, focused: bool) -> std::collections::HashMap<String, Pos2> {
-            let input = RawInput {
+            let mut input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(820., 520.))),
                 events,
                 focused,
                 ..Default::default()
             };
+            self.dialog.handle_input(&self.ctx, &mut input);
             let mut output = self.ctx.run_ui(input, |ui| {
                 self.dialog.show(
                     ui.ctx(),
@@ -452,36 +503,76 @@ mod tests {
         assert!(!view.sign.pending());
     }
 
-    #[test]
-    fn email_is_visible_and_password_visibility_is_local_and_temporary() {
+    fn active_preview() -> Preview {
         let mut view = Preview::new();
         {
-            let mut state = lock(&view.sign.state);
-            state.phase = Phase::Active;
-            state.frame = Some(egui::ColorImage::filled([600, 300], egui::Color32::BLACK));
+            let mut s = lock(&view.sign.state);
+            s.phase = Phase::Active;
+            s.size = [1080, 600];
+            s.frame = Some(egui::ColorImage::filled([540, 300], egui::Color32::BLACK));
         }
-        view.dialog.email = Zeroizing::new("dummy-name".into());
-        view.dialog.password = Zeroizing::new("dummy-password".into());
         for _ in 0..4 {
             view.labels();
         }
-        let labels = view.labels();
-        assert!(labels.contains_key("dummy-name"));
-        assert!(labels.keys().any(|s| s.contains("•••")));
-        assert!(!labels.contains_key("dummy-password"));
-        view.click("Show");
-        assert!(view.labels().contains_key("dummy-password"));
-        view.click("Hide");
-        assert!(!view.labels().contains_key("dummy-password"));
-        view.click("Show");
-        assert!(!view.frame(vec![], false).contains_key("dummy-password"));
-        lock(&view.sign.state).focused = true;
-        view.click("Show");
-        view.click("Insert");
-        assert!(matches!(lock(&view.sign.state).input, Some(Input::Insert(_))));
-        assert!(view.dialog.password.is_empty() && !view.dialog.show_password);
-        view.sign.cancel();
-        view.dialog.show(&view.ctx, &view.brand, None);
-        assert!(view.dialog.email.is_empty() && view.dialog.password.is_empty() && view.dialog.preview.is_none());
+        view
+    }
+    fn click_preview(view: &mut Preview) {
+        let pos = egui::pos2(410., 240.);
+        for pressed in [true, false] {
+            view.frame(
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                true,
+            );
+        }
+        assert!(view.dialog.keyboard.is_some());
+    }
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+    #[test]
+    fn direct_entry_preserves_order_without_reactivating_local_buttons() {
+        use egui::{Event, Key, Modifiers};
+        let mut view = active_preview();
+        assert!(!view.labels().contains_key("Insert"));
+        view.frame(vec![Event::Text("ignore".into())], true);
+        assert!(lock(&view.sign.state).inputs.is_empty());
+        click_preview(&mut view);
+        view.frame(
+            vec![Event::Text("abc".into()), key(Key::Backspace, Modifiers::NONE), key(Key::Tab, Modifiers::NONE)],
+            true,
+        );
+        view.frame(vec![Event::Paste("dummy".into()), key(Key::Enter, Modifiers::NONE)], true);
+        let mut s = lock(&view.sign.state);
+        assert!(matches!(s.inputs.pop_front(), Some(Input::Click(_))));
+        assert!(matches!(s.inputs.pop_front(),Some(Input::Text(v)) if *v=="abc"));
+        assert!(matches!(s.inputs.pop_front(), Some(Input::Key("BackSpace"))));
+        assert!(matches!(s.inputs.pop_front(), Some(Input::Key("Tab"))));
+        assert!(matches!(s.inputs.pop_front(),Some(Input::Text(v)) if *v=="dummy"));
+        assert!(matches!(s.inputs.pop_front(), Some(Input::Key("Return"))));
+        assert!(s.inputs.is_empty() && s.phase == Phase::Active);
+    }
+
+    #[test]
+    fn focus_loss_shortcuts_and_multiline_paste_do_not_send_secrets() {
+        use egui::{Event, Key, Modifiers};
+        let mut view = active_preview();
+        click_preview(&mut view);
+        view.frame(
+            vec![Event::Paste("x\ny".into()), key(Key::Tab, Modifiers::ALT), key(Key::Enter, Modifiers::CTRL)],
+            true,
+        );
+        assert!(view.dialog.warning.is_some());
+        view.frame(vec![Event::WindowFocused(false), Event::Text("ignore".into())], false);
+        view.frame(vec![Event::Paste("ignore".into())], true);
+        assert_eq!(lock(&view.sign.state).inputs.len(), 1);
+        assert!(view.dialog.keyboard.is_none());
     }
 }

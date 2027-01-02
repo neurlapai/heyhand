@@ -88,6 +88,8 @@ impl Control {
                 | Request::Click { at: Some(_), button: heyhand_core::Button::Left, count: 1, modifiers: None } => {}
                 Request::Type { text }
                     if !text.is_empty() && text.len() <= 1024 && !text.chars().any(char::is_control) => {}
+                Request::Key { combo, repeat: 1 }
+                    if matches!(combo.as_str(), "Tab" | "Shift+Tab" | "BackSpace" | "Return") => {}
                 _ => bail!("Unsupported private interaction"),
             }
         }
@@ -198,7 +200,15 @@ mod tests {
         assert!(insert("dummy\nnext").is_err());
         assert!(insert("").is_err());
         assert!(insert(&"x".repeat(1025)).is_err());
-        assert!(c.authorize(1, Level::Full, &Request::Key { combo: "Return".into(), repeat: 1 }).is_err());
+        let key = |combo: &str, repeat| Request::Key { combo: combo.into(), repeat };
+        for name in ["Tab", "Shift+Tab", "BackSpace", "Return"] {
+            assert!(c.authorize(1, Level::Full, &key(name, 1)).is_ok());
+            assert!(c.authorize(2, Level::Full, &key(name, 1)).is_err());
+            assert!(c.authorize(1, Level::Full, &key(name, 2)).is_err());
+        }
+        for name in ["ctrl+v", "alt+Tab", "super+r", "Escape", "Tab+Return"] {
+            assert!(c.authorize(1, Level::Full, &key(name, 1)).is_err());
+        }
         assert!(c.authorize(2, Level::View, &Request::SystemInfo).is_err());
         c.authorize(1, Level::Full, &Request::PrivateLogin { begin: false }).unwrap();
         c.leave(1);

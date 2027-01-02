@@ -183,9 +183,11 @@ Use version 0.1.2 or later on both computers. For example, ask your AI
 1. Check the computer in Heyhand, then choose **Start sign-in**.
    Wait for the private preview. The Agent blocks other Heyhand connections
    from taking screenshots or interacting with the desktop.
-2. Verify the site and click the username field in the preview. Check focus,
-   enter the value in Heyhand and choose **Insert**. Repeat for the password
-   or one-time code. Submit by clicking the site’s button in the preview.
+2. Verify the site, click a field in the preview and type or paste directly.
+   Use Tab or Shift+Tab to move between fields, Backspace to correct text
+   and Enter or the page’s button to submit. Paste sends a single line of
+   text (up to 1,024 bytes) without changing the remote clipboard. Click
+   the field again after switching away from Heyhand.
 3. Hide sensitive details before choosing **Resume AI**.
    The AI receives a status message and can take new screenshots after you
    resume. **Cancel and stop**, loss of the private connection or ten minutes

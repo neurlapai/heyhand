@@ -952,6 +952,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.login.handle_input(ctx, input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         for id in std::mem::take(&mut self.to_connect) {
             let ctx = ui.ctx().clone();
