@@ -499,18 +499,24 @@ impl Devices {
             .map(|(row, device)| {
                 let access = match &device.access {
                     Some(access) if access.holder == caller => "; you have access",
-                    _ => "; call `request_access` before using it",
+                    _ if device.ask.as_ref().is_some_and(|ask| ask.holder == caller) => {
+                        "; waiting for approval in Heyhand"
+                    }
+                    _ if matches!(row.status, Status::Connected { .. }) && row.on && !row.paused => {
+                        "; call `request_access` before using it"
+                    }
+                    _ => "",
                 };
                 let state = match (&row.status, row.on) {
                     (Status::RemotePaused, true) => "control paused on the remote computer".to_owned(),
                     _ if row.paused => "agent control paused by the user".to_owned(),
                     (Status::Connected { width, height, .. }, true) => {
-                        format!("connected, screen {width} x {height}{access}")
+                        format!("connected, screen {width} x {height}")
                     }
                     (_, true) => "connecting: not reachable right now".to_owned(),
                     (_, false) => "not connected: the user has to connect it in the Heyhand app".to_owned(),
                 };
-                format!("- {:?} at {} ({state})", row.label, row.address)
+                format!("- {:?} at {} ({state}{access})", row.label, row.address)
             })
             .collect();
         let head = match lines.len() {
@@ -532,7 +538,7 @@ pub fn run_tool(devices: &Shared, caller: &Caller, name: &str, input: &Value) ->
     if name == REQUEST_ACCESS {
         return request(devices, caller, id, &session, input);
     }
-    {
+    let generation = {
         let mut list = lock(devices);
         let label = list.label_of(id);
         let device = list.find_mut(id).ok_or_else(|| anyhow!("{label:?} was removed from the Heyhand app"))?;
@@ -552,13 +558,14 @@ pub fn run_tool(devices: &Shared, caller: &Caller, name: &str, input: &Value) ->
                 "you have not been let onto {label:?}: call `request_access` first, and wait for the user to allow it"
             ),
         }
-    }
+        session.generation()
+    };
     // The rest of the input is the tool's own.
     let mut input = input.clone();
     if let Some(fields) = input.as_object_mut() {
         fields.remove(DEVICE);
     }
-    session.run_tool(name, &input)
+    session.run_tool(generation, name, &input)
 }
 
 /// Asks the user to let the caller onto a device, and waits a while for the answer.
@@ -571,6 +578,9 @@ fn request(devices: &Shared, caller: &Caller, id: u64, session: &Session, input:
         || anyhow!("The user declined: you may not use this computer. Do not ask again unless they tell you to.");
     let granted = |label: &str| {
         // The remote computer shows who controls it from now, not from the first action.
+        if session.paused() || session.remote_paused() {
+            return Ok(Output::Text(format!("Access granted to {label:?}, but control is paused. Wait for the user to resume before taking a screenshot.")));
+        }
         session.warm();
         Ok(Output::Text(format!(
             "Access to {label:?} granted. Take a screenshot to see its screen, and call `release_access` when your work there is done."
@@ -726,7 +736,7 @@ mod tests {
         list.connect(b, || {});
         list.set_paused(a, true);
         let first = list.pick(Some("127.0.0.1")).unwrap();
-        let error = first.run_tool("screenshot", &json!({})).err().unwrap();
+        let error = first.run_tool(first.generation(), "screenshot", &json!({})).err().unwrap();
         assert!(error.to_string().contains("paused"));
         assert!(list.describe("").contains("paused"));
         assert!(!list.pick(Some("127.0.0.2")).unwrap().paused());
@@ -776,6 +786,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
+        assert!(call("one", LIST_DEVICES).contains("waiting for approval"));
         assert_eq!(seen, ("Claude Code".to_owned(), Some("Check the build".to_owned())));
         lock(&shared).answer(a, false, false);
         assert!(asking.join().unwrap().unwrap_err().contains("declined"));

@@ -5,6 +5,7 @@
 // No console window on Windows: everything is said in the app's own window.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod instance;
 mod notice;
 mod overlay;
 mod password;
@@ -356,6 +357,15 @@ fn main() {
     if let Some(dir) = &state_dir {
         heyhand_update::settle(dir);
     }
+    let instance = match state_dir.as_deref().map(instance::Instance::claim) {
+        Some(Ok(None)) => return,
+        Some(Ok(Some(instance))) => Some(instance),
+        Some(Err(error)) => {
+            complain(&format!("Cannot open the Agent state folder.\n\n{error}"));
+            return;
+        }
+        None => None,
+    };
     let activity = Arc::new(Mutex::new(Activity::default()));
     let overlay = Overlay::start();
     lock(&activity).overlay = overlay.clone();
@@ -382,6 +392,7 @@ fn main() {
                 heyhand_update::Updater::start(heyhand_update::Product::Agent, &dir, busy, repaint)
             });
             Ok(Box::new(App {
+                _instance: instance.map(|i| i.watch(cc.egui_ctx.clone())),
                 brand: Brand::install(&cc.egui_ctx, Product::Agent),
                 panel: None,
                 name: heyhand_host::computer_name(),
@@ -434,6 +445,7 @@ enum Code {
 }
 
 struct App {
+    _instance: Option<Arc<instance::Instance>>,
     name: String,
     panel: Option<Panel>,
     brand: Brand,

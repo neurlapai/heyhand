@@ -16,6 +16,7 @@ heyhand-ui = { path = "../heyhand-ui" }
 heyhand-update = { path = "../heyhand-update" }
 anyhow.workspace = true
 serde_json.workspace = true
+base64 = "0.22"
 clap.workspace = true
 hex.workspace = true
 getrandom = "0.2"

@@ -22,7 +22,7 @@
 
 ![Example session showing Heyhand’s computer list, activity log and live display beside Heyhand Agent’s session controls](assets/brand/docs/session.png)
 
-Heyhand lets **Codex**, **Claude Code**, **Antigravity** and other
+Heyhand lets **Codex**, **Claude Code**, **Antigravity**, **Cursor** and other
 [MCP clients](docs/cli.md#tools) see the screen, move the mouse and type on
 a paired computer.
 
@@ -38,7 +38,7 @@ computers you’re pairing. They need a direct network connection.
 
 1. Open **Heyhand Agent**, grant the [required permissions](docs/desktop.md#platforms) and note the address and eight-digit code.
 2. In **Heyhand**, select **Add a computer**, enter the address and code, then click **Connect**.
-3. Select **Connect your AI**. Run the copied command in your terminal or paste the URL into your client’s MCP settings.
+3. Select **Connect your AI**, choose your client and restart it. Keep Heyhand open. [Other setup options](docs/desktop.md#connect-your-ai)
 4. Send a prompt like the one below. Review the access request in Heyhand and select **Allow**.
 
 > Use Heyhand to open Calculator on the paired computer. Multiply 37 by 12 and tell me what you see.
@@ -46,7 +46,7 @@ computers you’re pairing. They need a direct network connection.
 Watch for **444** on the live screen. To add another computer, repeat steps 1 and 2.
 
 > [!IMPORTANT]
-> Pairing links and setup commands contain credentials. Keep them private and close sensitive windows before granting access.
+> Pairing links and private MCP URLs contain credentials. Keep them private and close sensitive windows before granting access.
 
 ## Examples
 

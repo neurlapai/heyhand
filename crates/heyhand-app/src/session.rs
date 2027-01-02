@@ -8,7 +8,7 @@ use heyhand_core::pairing::Pairing;
 use heyhand_core::ImageFormat;
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -98,11 +98,13 @@ pub struct Session {
     pairing: Pairing,
     view: SharedView,
     /// The connection the AI's actions use. Made on first use and after a loss.
-    computer: Mutex<Option<Computer>>,
+    computer: Mutex<Option<(u64, Computer)>>,
     /// The AI that was let onto the remote computer, which is told its name.
     controller: Mutex<Option<String>>,
     stop: Arc<AtomicBool>,
     paused: AtomicBool,
+    // A name is only a label. Invalidate queued work even when two clients have the same name.
+    generation: AtomicU64,
     repaint: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -116,6 +118,7 @@ impl Session {
             computer: Mutex::new(None),
             controller: Mutex::new(None),
             paused: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             stop: Arc::new(AtomicBool::new(false)),
             repaint: Box::new(repaint),
         });
@@ -126,7 +129,10 @@ impl Session {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        *lock(&self.computer) = None;
+        // An in-flight call discards its own connection when it finishes.
+        if let Ok(mut slot) = self.computer.try_lock() {
+            *slot = None;
+        }
         let mut view = lock(&self.view);
         view.status = Status::Disconnected;
         view.frame = None;
@@ -141,7 +147,10 @@ impl Session {
     /// acts, and with nobody the remote computer stops showing that it is
     /// controlled. This does not wait for the network or for a running command.
     pub fn set_controller(&self, ai: Option<&str>) {
-        *lock(&self.controller) = ai.map(str::to_owned);
+        let mut controller = lock(&self.controller);
+        *controller = ai.map(str::to_owned);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        drop(controller);
         if let Ok(mut slot) = self.computer.try_lock() {
             *slot = None;
         }
@@ -155,10 +164,17 @@ impl Session {
     /// computer shows who controls it before the first action. A failure is
     /// left for that action to report.
     pub fn warm(&self) {
-        let Some(controller) = lock(&self.controller).clone() else { return };
         let mut slot = lock(&self.computer);
-        if slot.is_none() && !self.paused() && !self.stop.load(Ordering::Relaxed) {
-            *slot = Computer::connect_as(&self.pairing, AI_EDGE, Some(&controller)).ok();
+        let generation = self.generation();
+        let Some(controller) = lock(&self.controller).clone() else { return };
+        if slot.as_ref().is_none_or(|(owner, _)| *owner != generation)
+            && self.current(generation)
+            && !self.remote_paused()
+        {
+            *slot = Computer::connect_as(&self.pairing, AI_EDGE, Some(&controller)).ok().map(|c| (generation, c));
+            if !self.current(generation) {
+                *slot = None;
+            }
         }
     }
 
@@ -172,31 +188,51 @@ impl Session {
         self.paused.load(Ordering::Acquire)
     }
 
+    pub fn remote_paused(&self) -> bool {
+        matches!(lock(&self.view).status, Status::RemotePaused)
+    }
+
     /// The human can still watch the mirror. Close the input connection on pause
     /// to release held buttons, without blocking the UI on a running tool.
     pub fn set_paused(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Release);
+        if self.paused.swap(paused, Ordering::AcqRel) == paused {
+            return;
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
         if paused {
             if let Ok(mut slot) = self.computer.try_lock() {
                 *slot = None;
             }
             lock(&self.view).gesture = Default::default();
         }
-        (self.repaint)();
+        self.note(if paused { "Agent paused" } else { "Agent resumed" }.into(), false);
     }
 
     /// Turns down a call made during a pause, and shows the user that it was.
     fn refused(&self, name: &str, input: &Value) -> anyhow::Error {
         lock(&self.view).log(format!("{} refused: control is paused", describe(name, input)), true);
         (self.repaint)();
-        anyhow!("agent control is paused in Heyhand")
+        anyhow!("Agent control is paused in Heyhand. Wait for the user to resume, then take a fresh screenshot.")
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn current(&self, generation: u64) -> bool {
+        !self.paused() && !self.stop.load(Ordering::Relaxed) && self.generation() == generation
     }
 
     /// Runs one of the AI's tool calls and records it for the window.
-    pub fn run_tool(&self, name: &str, input: &Value) -> Result<Output> {
+    pub fn run_tool(&self, generation: u64, name: &str, input: &Value) -> Result<Output> {
         // Reject calls made during a pause even if an earlier command is still finishing.
         if self.paused() {
             return Err(self.refused(name, input));
+        }
+        if self.remote_paused() {
+            return Err(anyhow!(
+                "Control is paused on the remote computer. Wait for the user to resume Heyhand Agent."
+            ));
         }
         let mut slot = lock(&self.computer);
         if self.stop.load(Ordering::Relaxed) {
@@ -206,27 +242,31 @@ impl Session {
             drop(slot);
             return Err(self.refused(name, input));
         }
+        if !self.current(generation) {
+            return Err(anyhow!("Control changed while waiting. Check `list_devices` and take a fresh screenshot."));
+        }
         // Only an AI the user let on acts here; what it is called is told to the remote computer.
         let Some(controller) = lock(&self.controller).clone() else {
             return Err(anyhow!("no AI has access to this computer: call `request_access` first"));
         };
-        let controller = Some(controller);
+        let mut reset = false;
         let result = (|| {
-            let computer = match &mut *slot {
-                Some(computer) => computer,
-                None => slot.insert(Computer::connect_as(&self.pairing, AI_EDGE, controller.as_deref())?),
-            };
-            if self.paused() || self.stop.load(Ordering::Relaxed) {
-                return Err(anyhow!("agent control was interrupted in Heyhand"));
+            // try_lock during a handoff may have missed a busy connection. Never
+            // reuse a socket that identified itself as a previous controller.
+            if slot.as_ref().is_none_or(|(owner, _)| *owner != generation) {
+                *slot = None;
+                *slot = Some((generation, Computer::connect_as(&self.pairing, AI_EDGE, Some(&controller))?));
             }
+            let (_, computer) = slot.as_mut().unwrap();
             let size = computer.screenshot_size();
-            let output = computer.execute(name, input)?;
+            let (output, discard) = self.execute(generation, name, input, |tool, args| computer.execute(tool, args))?;
+            reset = discard;
             Ok((output, size))
         })();
         // A dead connection would fail every later call too; connect again next time.
         // So would one whose AI lost its access, or was replaced, during the call.
-        if self.paused()
-            || *lock(&self.controller) != controller
+        if reset
+            || !self.current(generation)
             || result.as_ref().is_err_and(|e: &anyhow::Error| e.to_string().contains("lost the connection"))
         {
             *slot = None;
@@ -236,12 +276,12 @@ impl Session {
         let mut view = lock(&self.view);
         match &result {
             Ok((_, size)) => {
-                if !self.paused() && !self.stop.load(Ordering::Relaxed) {
+                if self.current(generation) {
                     view.gesture.trigger();
-                }
-                if name.contains("click") {
-                    if let Some(at) = point(input, "coordinate", *size) {
-                        view.click = Some((at, Instant::now()));
+                    if name.contains("click") {
+                        if let Some(at) = point(input, "coordinate", *size) {
+                            view.click = Some((at, Instant::now()));
+                        }
                     }
                 }
                 view.log(describe(name, input), false);
@@ -251,6 +291,50 @@ impl Session {
         drop(view);
         (self.repaint)();
         result.map(|(output, _)| output)
+    }
+
+    /// The caller holds the input connection through both calls. The flag
+    /// tells it to discard a failed connection without failing a completed input.
+    fn execute(
+        &self,
+        generation: u64,
+        name: &str,
+        input: &Value,
+        mut send: impl FnMut(&str, &Value) -> Result<Output>,
+    ) -> Result<(Output, bool)> {
+        let capture = heyhand_cli::mcp::capture_after(name, input)?;
+        if !self.current(generation) {
+            return Err(anyhow!("agent control was interrupted in Heyhand"));
+        }
+        if matches!(name, "screenshot" | "zoom") {
+            return self.capture_result(generation, || send(name, input)).map(|image| (image, false));
+        }
+        let output = send(name, input)?;
+        if !capture {
+            return Ok((output, false));
+        }
+        if name != "wait" {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        match self.capture_result(generation, || send("screenshot", &Value::Null)) {
+            Ok(image) => Ok((image, false)),
+            Err(error) => Ok((
+                Output::Text(format!("Action completed. Screenshot unavailable: {error}. Do not repeat the action.")),
+                true,
+            )),
+        }
+    }
+
+    fn capture_result(&self, generation: u64, capture: impl FnOnce() -> Result<Output>) -> Result<Output> {
+        let changed = || anyhow!("control changed or paused; check `list_devices`");
+        if !self.current(generation) {
+            return Err(changed());
+        }
+        let output = capture()?;
+        if !self.current(generation) {
+            return Err(changed());
+        }
+        Ok(output)
     }
 
     /// Streams the remote screen into the view until stopped, reconnecting as needed.
@@ -289,7 +373,9 @@ impl Session {
                         if self.stop.load(Ordering::Relaxed) {
                             return Ok(());
                         }
+                        self.generation.fetch_add(1, Ordering::AcqRel);
                         view.remote_paused();
+                        view.log("Control paused on the remote computer".into(), false);
                         drop(view);
                         remote_paused = true;
                         (self.repaint)();
@@ -319,6 +405,9 @@ impl Session {
             }
             if view.status != connected {
                 view.status = connected.clone();
+            }
+            if remote_paused {
+                view.log("Control resumed on the remote computer".into(), false);
             }
             remote_paused = false;
             view.frame = Some(frame);
@@ -371,6 +460,74 @@ fn describe(name: &str, input: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn input_runs_once_even_when_its_screenshot_fails() {
+        let pairing = Pairing { host: "127.0.0.1".into(), port: 0, fingerprint: [0; 32], token: String::new() };
+        let session = Session::start(pairing, Arc::new(Mutex::new(View::new())), || {});
+        session.set_controller(Some("Codex"));
+        let generation = session.generation();
+        let mut calls = Vec::new();
+        let (output, reset) = session
+            .execute(generation, "left_click", &json!({"coordinate":[5,10]}), |name, _| {
+                calls.push(name.to_owned());
+                if name == "screenshot" {
+                    Err(anyhow!("offline"))
+                } else {
+                    Ok(Output::Text("Clicked".into()))
+                }
+            })
+            .unwrap();
+        assert_eq!(calls, ["left_click", "screenshot"]);
+        assert!(reset && matches!(output, Output::Text(message) if message.contains("Do not repeat")));
+        let (output, reset) = session
+            .execute(generation, "wait", &json!({"duration":1}), |name, _| {
+                if name == "screenshot" {
+                    Ok(Output::Png(vec![1]))
+                } else {
+                    Ok(Output::Text("Done".into()))
+                }
+            })
+            .unwrap();
+        assert!(!reset && matches!(output, Output::Png(_)));
+        session
+            .execute(generation, "key", &json!({"capture":false}), |name, _| {
+                assert_eq!(name, "key");
+                Ok(Output::Text("Pressed".into()))
+            })
+            .unwrap();
+        assert!(session
+            .execute(generation, "key", &json!({"capture":1}), |_, _| panic!("invalid input sent"))
+            .is_err());
+        assert!(session
+            .execute(generation, "key", &json!({}), |name, _| {
+                assert_eq!(name, "key");
+                Err(anyhow!("failed input"))
+            })
+            .is_err());
+        session.stop();
+    }
+
+    #[test]
+    fn a_pause_or_handoff_cancels_a_pending_capture_even_for_the_same_name() {
+        let pairing = Pairing { host: "127.0.0.1".into(), port: 0, fingerprint: [0; 32], token: String::new() };
+        let session = Session::start(pairing, Arc::new(Mutex::new(View::new())), || {});
+        session.set_controller(Some("Codex"));
+        let first = session.generation();
+        assert!(session.capture_result(first, || Ok(Output::Png(vec![1]))).is_ok());
+        session.set_controller(Some("Codex"));
+        assert!(session.capture_result(first, || panic!("must not capture")).is_err());
+        assert!(session.run_tool(first, "key", &json!({"text":"Return"})).is_err());
+        let second = session.generation();
+        assert!(session
+            .capture_result(second, || {
+                session.set_paused(true);
+                session.set_paused(false);
+                Ok(Output::Png(vec![2]))
+            })
+            .is_err());
+        session.stop();
+    }
 
     #[test]
     fn remote_pause_clears_the_mirror_and_indicator() {

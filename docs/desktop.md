@@ -99,6 +99,26 @@ You cannot view or change the password during a connection. **Forget all
 computers** leaves the password in place. Change or remove it separately if
 someone else might know it.
 
+### Connect your AI
+
+Move Heyhand to its permanent location first. In **Connect your AI**, choose
+a client to register the [stdio bridge](cli.md#mcp-over-stdio). Keep Heyhand
+open and restart your client to load the tools.
+
+- **Codex**, **Claude Code** and **Antigravity** use the installed `codex`,
+  `claude` or `agy` command. Claude Code uses the user scope.
+- **Cursor** opens a confirmation in Cursor. Review the executable path and
+  confirm the installation there.
+- **Copy config** gives you the JSON for clients that support `mcpServers`.
+  Add the `heyhand` entry alongside your existing servers. It contains the
+  path to the app and its arguments. No token is needed.
+- **Copy private URL** is for HTTP clients. The address persists across
+  restarts and includes a secret. Keep it private.
+
+If you previously added Heyhand manually, check for an existing `heyhand`
+entry in your client’s user and project settings. Keep just one registration.
+If you move the app, update the executable path in that entry.
+
 ### Pairing links and MCP credentials
 
 - **Copy pairing link** produces a reusable `heyhand://` URL containing the
@@ -106,10 +126,6 @@ someone else might know it.
   or use it with the [CLI](cli.md). Anyone with that link and network access
   to the Agent can control the desktop. **Forget all computers** closes
   connections, rotates the link and revokes saved pairings.
-- **Connect your AI** provides a local MCP URL. It persists across restarts.
-  The last part is a secret. Keep it, copied commands and shell history private.
-  The setup command requires the corresponding CLI (`codex`, `claude` or
-  `agy`). For another MCP client, choose **Other MCP client**.
 - Start Heyhand with `--connect` and a pairing URL to add a computer on startup.
   Use `--mcp-port` to change its local MCP port.
 
@@ -149,13 +165,17 @@ their first action.
 | Heyhand Agent | **Pause control** or **Pause agent** | Blocks all controllers and pairing, and hides the mirror until a local user resumes. |
 | Heyhand Agent | **Stop control** or **Settings → Quit agent** | Prompts for confirmation before quitting. Closing the window only minimizes it. |
 
+Reopening Heyhand Agent with the same state folder brings the running window
+forward. To resume a remote pause, use **Resume** on that computer. After
+resuming, ask the AI to take a fresh screenshot before continuing.
+
 ### Several remote computers
 
 Choose **+** beside **Computers** to add another Agent. Select any computer
 to see its screen. Use **Rename** to assign a memorable name or **Forget
 computer → Forget** to remove a saved connection.
 
-One MCP URL covers all paired computers. The AI uses `list_devices` to
+One MCP connection covers all paired computers. The AI uses `list_devices` to
 discover names and passes a name as `device` to each tool. With just one
 computer connected, it can omit that parameter.
 

@@ -106,6 +106,7 @@ extern "C" {
 
 extern "C" {
     static _dispatch_main_q: c_void;
+    fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
     fn dispatch_sync_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
     fn pthread_main_np() -> i32;
 }
@@ -161,10 +162,14 @@ extern "C" fn tick(frame: *mut c_void) {
     });
 }
 
-/// Puts the agent's own windows in front again. Does nothing off the main thread.
+/// AppKit must restore the windows on the main queue, even on a second launch.
 pub(crate) fn bring_back() {
+    extern "C" fn restore(_: *mut c_void) {
+        bring_back();
+    }
     unsafe {
         if pthread_main_np() == 0 {
+            dispatch_async_f(addr_of!(_dispatch_main_q), std::ptr::null_mut(), restore);
             return;
         }
         let app: Id = msg_send![class!(NSApplication), sharedApplication];

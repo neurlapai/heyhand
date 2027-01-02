@@ -1,5 +1,5 @@
 //! `heyhand` runs on the computer that has the AI. It connects to the agent on
-//! a remote computer, gives the AI an MCP URL for controlling it, and mirrors
+//! a remote computer, offers control through an MCP bridge, and mirrors
 //! the remote screen so a person can watch what the AI does.
 
 // No console window on Windows: everything is said in the app's own window.
@@ -8,6 +8,7 @@
 mod connect_ai;
 mod devices;
 mod http;
+mod integrations;
 mod session;
 
 use anyhow::{Context, Result};
@@ -92,6 +93,7 @@ fn complain(message: &str) {
 
 fn run() -> Result<()> {
     let args = Args::parse();
+    let custom_config = args.config_dir.is_some();
     let config_dir = match args.config_dir {
         Some(dir) => dir,
         None => default_config_dir()?,
@@ -110,6 +112,7 @@ fn run() -> Result<()> {
     // Right after an update the copy before may still be letting go of the MCP port.
     heyhand_update::settle(&config_dir);
 
+    let bridge = integrations::Bridge::current(custom_config.then_some(config_dir.as_path()));
     let mut devices = Devices::load(&config_dir.join("devices.json"), &config_dir.join("remote"));
     let given = args.connect.as_deref().map(Pairing::parse).transpose()?.map(|pairing| devices.add(pairing));
     // What was connected when the app closed is connected again, and so is the one asked for.
@@ -168,7 +171,7 @@ fn run() -> Result<()> {
                 renaming: None,
                 forgetting: None,
                 error: None,
-                connect_ai: Default::default(),
+                connect_ai: connect_ai::ConnectAi::new(bridge),
                 texture: None,
                 shown: None,
                 ring: None,
@@ -691,7 +694,7 @@ impl App {
                     if ui
                         .add_sized([148., 40.], self.brand.action(icon, label))
                         .on_hover_text(if row.paused {
-                            "Allow AI commands again."
+                            "Allow new AI commands on this computer. Paused commands won’t replay."
                         } else {
                             "Block new AI commands on this computer. A running command can finish."
                         })
@@ -747,7 +750,7 @@ impl App {
         let message = match &row.status {
             Status::RemotePaused if row.on => "Resume control in Heyhand Agent on the remote computer.".into(),
             Status::Retrying(error) if row.on => format!("{error} · Retrying…"),
-            _ if row.paused => "Agent control paused".into(),
+            _ if row.paused => "Paused here · You can still watch the screen".into(),
             _ if connected && row.asking.is_some() => "An AI is waiting for your answer".into(),
             _ if connected => match &row.ai {
                 Some(ai) if gesture.active() => format!("{ai} is controlling {}", row.label),

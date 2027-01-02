@@ -1,100 +1,155 @@
-//! The address and setup commands contain a token. Only create clipboard
-//! payloads on request, never include the token in a label or tooltip.
+//! One-click registration. Only the explicit HTTP fallback copies a secret.
+use crate::integrations::{Bridge, Client};
 use eframe::egui;
-use heyhand_ui::{dialog, text, Brand, Icon, Weight, FAINT, GREEN, ICE, MUTED};
-use std::time::{Duration, Instant};
+use heyhand_ui::{dialog, text, Brand, Icon, Weight, FAINT, GREEN, ICE, MUTED, RED};
+use std::sync::mpsc::{self, Receiver};
 
-const COPIED_NOTE: Duration = Duration::from_secs(2);
-
-#[derive(Clone, Copy, PartialEq)]
-enum Client {
-    Codex,
-    Claude,
-    Antigravity,
-    Other,
+enum Status {
+    Ready,
+    Installing(Client, Receiver<Result<(), String>>),
+    Installed(Client),
+    Failed(String),
+    Copied(&'static str),
 }
 
-impl Client {
-    fn clipboard(self, url: &str) -> String {
-        match self {
-            Self::Codex => format!("codex mcp add heyhand --url {url}"),
-            Self::Claude => format!("claude mcp add --transport http heyhand {url}"),
-            Self::Antigravity => format!("agy mcp add --type http heyhand {url}"),
-            Self::Other => url.to_owned(),
-        }
-    }
-}
-
-#[derive(Default)]
 pub struct ConnectAi {
     open: bool,
-    copied: Option<(Client, Instant)>,
+    bridge: Option<Bridge>,
+    status: Status,
 }
 
 impl ConnectAi {
+    pub fn new(bridge: Option<Bridge>) -> Self {
+        Self { open: false, bridge, status: Status::Ready }
+    }
+
     pub fn open(&mut self) {
         self.open = true;
+    }
+
+    fn install(&mut self, client: Client, ctx: egui::Context) {
+        let Some(bridge) = self.bridge.clone() else { return };
+        let (sender, receiver) = mpsc::channel();
+        self.status = Status::Installing(client, receiver);
+        std::thread::spawn(move || {
+            let _ = sender.send(bridge.install(client));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll(&mut self) {
+        if let Status::Installing(client, pending) = &self.status {
+            self.status = match pending.try_recv() {
+                Ok(Ok(())) => Status::Installed(*client),
+                Ok(Err(error)) => Status::Failed(error),
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Status::Failed("Setup stopped. Check your MCP settings.".into())
+                }
+            };
+        }
     }
 
     pub fn show(&mut self, ctx: &egui::Context, brand: &Brand, url: &str) {
         if !self.open {
             return;
         }
-        let closed = dialog(ctx, "connect-ai", 410., |ui| {
+        self.poll();
+        let busy = matches!(self.status, Status::Installing(..));
+        let closed = dialog(ctx, "connect-ai", 422., |ui| {
             brand.dialog_title(ui, "Connect your AI");
             ui.label(
-                text(
-                    "Run the command for your AI in a terminal, or paste the server URL into your AI’s MCP settings.",
-                    Weight::Medium,
-                    14.,
-                )
-                .color(MUTED),
+                text("Add Heyhand to your AI’s MCP settings. Keep Heyhand open while you work.", Weight::Medium, 14.)
+                    .color(MUTED),
             );
-            ui.vertical(|ui| {
+            ui.add_enabled_ui(!busy && self.bridge.is_some(), |ui| {
                 ui.spacing_mut().item_spacing.y = 4.;
-                for (client, name, icon) in [
-                    (Client::Codex, "Codex", Icon::Codex),
-                    (Client::Claude, "Claude Code", Icon::Claude),
-                    (Client::Antigravity, "Antigravity", Icon::Antigravity),
-                    (Client::Other, "Other MCP client", Icon::Mcp),
+                for (client, icon) in [
+                    (Client::Codex, Icon::Codex),
+                    (Client::Claude, Icon::Claude),
+                    (Client::Antigravity, Icon::Antigravity),
+                    (Client::Cursor, Icon::External),
                 ] {
-                    let done = self.copied.is_some_and(|(last, at)| last == client && at.elapsed() < COPIED_NOTE);
-                    let action = if client == Client::Other { "Copy URL" } else { "Copy command" };
-                    let (label, trail, ink) =
-                        if done { ("Copied", Icon::Check, GREEN) } else { (action, Icon::Copy, ICE) };
+                    let name = client.name();
+                    let (label, trail, ink) = match self.status {
+                        Status::Installing(c, _) if c == client => ("Adding…", Icon::Refresh, MUTED),
+                        Status::Installed(c) if c == client && client != Client::Cursor => {
+                            ("Added", Icon::Check, GREEN)
+                        }
+                        _ if client == Client::Cursor => ("Open Cursor", Icon::External, ICE),
+                        _ => ("Add to client", Icon::Plus, ICE),
+                    };
                     let button = egui::Button::new((
-                        brand.glyph(icon, 26., egui::Color32::WHITE),
+                        brand.glyph(icon, 24., egui::Color32::WHITE),
                         text(name, Weight::SemiBold, 15.),
                     ))
                     .right_text((text(label, Weight::SemiBold, 13.).color(ink), brand.glyph(trail, 16., ink)))
                     .gap(12.)
                     .frame_when_inactive(false);
                     let row = ui
-                        .add_sized([ui.available_width(), 54.], button)
+                        .add_sized([ui.available_width(), 45.], button)
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                     row.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name} · {label}"))
+                        egui::WidgetInfo::labeled(egui::Role::Button, row.enabled(), format!("{name} · {label}"))
                     });
                     if row.clicked() {
-                        ctx.copy_text(client.clipboard(url));
-                        self.copied = Some((client, Instant::now()));
-                        ctx.request_repaint_after(COPIED_NOTE);
+                        self.install(client, ctx.clone());
                     }
                 }
             });
             ui.horizontal(|ui| {
-                ui.add(brand.glyph(Icon::Lock, 15., FAINT));
-                ui.label(
-                    text("Keep copied text private. It includes your access token.", Weight::Medium, 13.).color(FAINT),
-                );
+                let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
+                ui.add_enabled_ui(!busy && self.bridge.is_some(), |ui| {
+                    if ui
+                        .add_sized([width, 36.], egui::Button::new((brand.glyph(Icon::Copy, 15., ICE), "Copy config")))
+                        .clicked()
+                    {
+                        if let Some(bridge) = &self.bridge {
+                            ctx.copy_text(bridge.config());
+                            self.status =
+                                Status::Copied("MCP configuration copied. Paste it into your client’s settings.");
+                        }
+                    }
+                });
+                ui.add_enabled_ui(!busy, |ui| {
+                    if ui
+                        .add_sized(
+                            [width, 36.],
+                            egui::Button::new((brand.glyph(Icon::Lock, 15., ICE), "Copy private URL")),
+                        )
+                        .clicked()
+                    {
+                        ctx.copy_text(url.to_owned());
+                        self.status =
+                            Status::Copied("Private URL copied. It contains an access token. Don’t share it.");
+                    }
+                });
             });
+            let (message, color) = match &self.status {
+                Status::Failed(error) => (error.clone(), RED),
+                Status::Installed(Client::Cursor) => ("Confirm the installation in Cursor.".to_owned(), ICE),
+                Status::Installed(client) => {
+                    (format!("Heyhand added. Restart {} to load the tools.", client.name()), GREEN)
+                }
+                Status::Copied(message) => (message.to_string(), GREEN),
+                _ if self.bridge.is_none() => {
+                    ("Couldn’t locate Heyhand. Use the private URL for HTTP clients.".to_owned(), RED)
+                }
+                _ => (
+                    "Other clients can use Copy config. Only the private URL contains your access token.".to_owned(),
+                    FAINT,
+                ),
+            };
+            ui.label(text(message, Weight::Medium, 13.).color(color));
         });
         if closed {
-            *self = Self::default();
+            self.open = false;
+            if !busy {
+                self.status = Status::Ready;
+            }
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,7 +159,7 @@ mod tests {
     fn dialog_only_copies_the_chosen_item_and_resets_on_dismissal() {
         let ctx = egui::Context::default();
         let brand = Brand::install(&ctx, heyhand_ui::Product::App);
-        let mut dialog = ConnectAi::default();
+        let mut dialog = ConnectAi::new(Bridge::current(None));
         dialog.open();
         let url = "http://127.0.0.1:7893/mcp/test-token";
         let mut frame = |events| {
@@ -137,7 +192,7 @@ mod tests {
         for _ in 0..4 {
             assert!(frame(vec![]).1.is_empty());
         }
-        let (mut labels, empty) = frame(vec![]);
+        let (labels, empty) = frame(vec![]);
         assert!(empty.is_empty());
         let mut click = |pos| {
             let event = |pressed| Event::PointerButton {
@@ -149,18 +204,17 @@ mod tests {
             assert!(frame(vec![Event::PointerMoved(pos), event(true)]).1.is_empty());
             frame(vec![event(false)])
         };
-        for (client, prefix) in [
-            ("Codex", "codex mcp add heyhand --url "),
-            ("Claude Code", "claude mcp add --transport http heyhand "),
-            ("Antigravity", "agy mcp add --type http heyhand "),
-            ("Other MCP client", ""),
-        ] {
-            let (next, copies) = click(labels[client]);
-            assert_eq!(copies, [format!("{prefix}{url}")]);
-            labels = next;
+        for name in ["Codex", "Claude Code", "Antigravity", "Cursor"] {
+            assert!(labels.contains_key(name));
         }
+        let (after, copies) = click(labels["Copy config"]);
+        assert_eq!(copies.len(), 1);
+        assert!(!copies[0].contains("test-token"));
+        let json: serde_json::Value = serde_json::from_str(&copies[0]).unwrap();
+        assert_eq!(json["mcpServers"]["heyhand"]["args"][0], "mcp");
+        assert_eq!(click(after["Copy private URL"]).1, [url]);
         assert!(click(pos2(60., 60.)).1.is_empty());
         assert!(!dialog.open);
-        assert!(dialog.copied.is_none());
+        assert!(matches!(dialog.status, Status::Ready));
     }
 }

@@ -68,10 +68,11 @@ computer. It finds the app by itself, so there is no URL or pairing link to
 copy, and the app's rules apply unchanged: every paired computer is
 available, and you approve each [access request](desktop.md#access-requests).
 
-Replace the executable path with the absolute path on your system.
+Use [Connect your AI](desktop.md#connect-your-ai) for automatic setup.
+For manual setup, replace the executable path with the absolute path on your system.
 
 ```sh
-claude mcp add heyhand -- /path/to/heyhand mcp
+claude mcp add --scope user heyhand -- /path/to/heyhand mcp
 # on macOS: "/Applications/Heyhand.app/Contents/MacOS/heyhand" mcp
 ```
 
@@ -107,9 +108,18 @@ For the desktop MCP server, call `list_devices`, request access to the target,
 then take a screenshot. With multiple computers, pass the name in `device`
 on each call after `list_devices`. Release access when finished.
 
-Coordinates refer to pixels of the latest full screenshot. The long side
-is capped at 1366 pixels by default. The CLI accepts `--max-edge` and maps
-coordinates back to the remote display.
+Coordinates refer to pixels of the latest full screenshot. The default
+longest side is 1366 pixels. For a single MCP screenshot, set `max_edge`
+to an integer from 640 to 2048. The standalone CLI uses `--max-edge`.
+
+MCP clicks, drags, button releases, scrolling, typing, keys and waits return
+a fresh screenshot by default. Set `capture: false` for intermediate actions.
+For `mouse_move` and `left_mouse_down`, opt in with `capture: true`. These
+automatic screenshots use the default size.
+
+If an action succeeds but the image fails, request a screenshot separately.
+Repeating the action could submit a form or type the same text twice.
+Take a fresh screenshot after a pause or reconnect.
 
 | Tool | Inputs and behavior |
 | --- | --- |
